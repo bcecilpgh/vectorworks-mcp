@@ -122,7 +122,7 @@ before changing anything that touches Vectorworks.
   are refused, interactive ones unless the job has `allow_dialogs`. Both
   tables are installed beside the bridge (`install-plugin`, `vw_doctor`
   checks). Argument *values* and handle object types are still unchecked.
-  Live 2026-11-20: the colour call that opened the alert now returns
+  Live 2026-11-20: the color call that opened the alert now returns
   `VSArgumentError` in 9 ms, no window. What blocks jobs is the Script
   Errors alert, a plug-in's Object Preferences dialog and a right-click
   menu held open; Vectorworks' own dialogs (About, Vectorworks Preferences)
@@ -218,7 +218,7 @@ on a throwaway doc and record findings in `docs/vs-notes.md`:
       in chain order with totals and flags broken chains. Corners: see
       Hoists above (`vw_insert_truss_path`, 2026-11-21); the F34 library
       straights are start-based, so pieces are now placed by the record's
-      `Low` point. Michael has no Braceworks licence,
+      `Low` point. Michael has no Braceworks license,
       so the "does it calculate" check is off the list.
 - [~] **Lighting fixtures.** `vw_insert_lighting_devices` (live 2026-11-17): fixture
       symbol → `vs.Symbol` + "Convert to Instrument" menu command → real Lighting
@@ -282,7 +282,7 @@ plot the same day. Still unverified: the `.mcpb` install in Claude Desktop, hois
 - [x] b. `vw_apply_class_standard`, `vw_create_sheet` (live: object variable 1003 =
       scale, title/number/project in the Title Block Sheet/Project Data records).
 - [x] c. `vw_screenshot(mapping=True)` + `vw_point_to_world` (live-calibrated: display
-      density x zoom / scale, view centre = centre of the white drawing area).
+      density x zoom / scale, view center = center of the white drawing area).
 - [x] d. `vw_doctor`, `vw_ping` lists documents, session-start instructions,
       skill, `.mcpb` bundle (validated with the official schema; round trip over
       stdio from the unzipped bundle worked).

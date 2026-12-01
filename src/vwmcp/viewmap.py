@@ -6,7 +6,7 @@ display's physical pixel density (100 % = true size on screen), so
     pixels per drawing unit = points_per_inch * image_px_per_point
                               * zoom / 100 / (layer_scale * units_per_inch)
 
-and the view centre (`vs.GetVCenter`) sits at the centre of the white
+and the view center (`vs.GetVCenter`) sits at the center of the white
 drawing area, which is found in the capture itself (the UI around it is
 darker). `vs.ModelPt2DToScreenPt` does not help: it returns model
 coordinates unchanged in Top/Plan. Exact in Top/Plan only; a 3D view gets a

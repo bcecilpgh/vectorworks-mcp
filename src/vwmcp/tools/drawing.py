@@ -167,7 +167,7 @@ def vw_create_class(
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
     """Create one class in the open document with default attributes.
-    For a whole consistent class set with colours and line weights use
+    For a whole consistent class set with colors and line weights use
     vw_apply_class_standard instead. The active class is left unchanged and
     no object is moved into the new class (pass class_name= to the insert
     tools, or vw_set_record). One revertible step: vw_revert_last deletes the
@@ -190,7 +190,7 @@ def vw_apply_class_standard(
                                   "recorded for revert). Default False leaves existing classes alone.")] = False,
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
-    """Give the document a consistent set of Spotlight classes with colours and line weights.
+    """Give the document a consistent set of Spotlight classes with colors and line weights.
     Use it once per show file so plots look tidy and layers can be filtered;
     for a single ad-hoc class use vw_create_class. Missing classes are created
     and styled; existing ones are left alone unless overwrite=True. No object
@@ -307,12 +307,12 @@ def vw_move_objects(
 def vw_rotate_objects(
     uuids: Annotated[list[str], _d("UUIDs of the objects to rotate; at least one. One unknown UUID rotates nothing.")],
     angle: Annotated[float, _d("Rotation in degrees, counter-clockwise in plan view (Top/Plan).")],
-    center: Annotated[list[float] | None, _d(f"[x, y] in {_UNITS} to rotate about. Omitted: the centre of the "
+    center: Annotated[list[float] | None, _d(f"[x, y] in {_UNITS} to rotate about. Omitted: the center of the "
                                              "objects' combined extents, so a group turns in place.")] = None,
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
     """Rotate objects in plan view about a point, keeping their positions relative to each other.
-    Every object turns by the same angle about the same centre. All-or-nothing
+    Every object turns by the same angle about the same center. All-or-nothing
     on unknown UUIDs. One revertible step: vw_revert_last turns them back (a
     plug-in regeneration in between can leave an object off by a fraction of
     a unit). For a different rotation per object use vw_set_record on its
@@ -451,7 +451,7 @@ def vw_insert_truss_run(
     count: Annotated[int, _d("Number of pieces placed end to end; at least 1.")],
     rotation: Annotated[float, _d("Direction of the run in degrees: 0 = along +x, 90 = along +y.")] = 0.0,
     z: Annotated[float, _d(f"How high to raise the truss in {_UNITS}: its underside sits at z, the "
-                            "centre line half the truss height above (live 2026-11-21).")] = 0.0,
+                            "center line half the truss height above (live 2026-11-21).")] = 0.0,
     position_name: Annotated[str | None, _d("Spotlight position name written into every piece, so lighting "
                                             "devices can refer to the run. Omitted: left empty.")] = None,
     layer: Annotated[str | None, _d(_LAYER)] = None,
@@ -468,7 +468,7 @@ def vw_insert_truss_run(
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
     """Place a straight run of truss pieces end to end, or stack them into a tower, linked into one truss system the way Spotlight's Insert Truss tool does.
-    Creates `count` TrussItem objects on the symbol's length centres from
+    Creates `count` TrussItem objects on the symbol's length centers from
     (x, y) along `rotation`, dimensions, weight and type from the symbol's
     Braceworks record, chained into a new truss system. With vertical=True
     the pieces are stacked upward from (x, y, z) into a tower, optionally on
@@ -502,10 +502,10 @@ def vw_insert_truss_path(
     corner: Annotated[str, _d("Name of the corner symbol of the same truss family, such as 'Global Truss "
                               "F34C21 Corner' (90 degrees), F34C20 (60), F34C22 (120), F34C23 (135). The "
                               "path's bends must match the corner's angle.")],
-    path: Annotated[list[list[float]], _d(f"[[x, y], ...] in {_UNITS}: the centre line of the truss, at "
+    path: Annotated[list[list[float]], _d(f"[[x, y], ...] in {_UNITS}: the center line of the truss, at "
                                           "least two points. Every interior point gets a corner.")],
     z: Annotated[float, _d(f"How high to raise the truss in {_UNITS}: its underside sits at z, the "
-                            "centre line half the truss height above. Default 0.")] = 0.0,
+                            "center line half the truss height above. Default 0.")] = 0.0,
     position_name: Annotated[str | None, _d("Spotlight position name written on every piece, so fixtures "
                                             "can hang on it.")] = None,
     layer: Annotated[str | None, _d(_LAYER)] = None,
@@ -552,7 +552,7 @@ def vw_list_truss(
     """Inventory of the truss in the document, grouped by truss system in chain order.
     Reads only. Each system lists its pieces in order along the chain with
     count, total length and weight, symbols, position names, each piece's 3D
-    centre and the run's plan bounding box (document units, independent of
+    center and the run's plan bounding box (document units, independent of
     the current view); `linked` is False when a run's pieces are not chained.
     Returns {runs: [{system, count, total_length, total_weight_kg, positions,
     symbols, linked, bbox, pieces: [{uuid, symbol, length, center, class,
@@ -566,7 +566,7 @@ def vw_insert_hoists(
                               "'Dead Hang 1 Ton Audio' or a chain motor from the Rigging/Hoists libraries "
                               "(vw_list_library, then vw_import_resource). It must carry a HoistObjectData record.")],
     points: Annotated[list[list[float]], _d(f"[[x, y], ...] in {_UNITS}: one hoist per point, usually on a "
-                                            "truss run (vw_list_truss gives piece centres).")],
+                                            "truss run (vw_list_truss gives piece centers).")],
     height: Annotated[str, _d("Hook height above the low point, as a dimension string: '12 m', '39\'4\"', "
                               "'15000 mm', or a number in document units. Sets the hoist's hook-to-hook "
                               "distance and chain length.")],
@@ -789,7 +789,7 @@ def vw_insert_platform(
 ) -> dict:
     """Build a platform of Stage Decks together with one flight of Stage Steps on a chosen edge, as one revertible step.
     The decks are laid out exactly as vw_insert_stage_decks does; the flight
-    is centred on the `steps_on` edge and descends away from the platform. Use
+    is centerd on the `steps_on` edge and descends away from the platform. Use
     vw_insert_stage_decks or vw_insert_stage_steps alone when only one part is
     wanted. All document units. One vw_revert_last removes decks and steps
     together. Returns {decks: [{uuid, center, size}], footprint, steps: {uuid,
@@ -826,8 +826,8 @@ def vw_insert_band(
                                                  "for the label (default: the symbol name)}. At least one.")],
     layer: Annotated[str | None, _d(_LAYER)] = None,
     class_name: Annotated[str | None, _d(_CLASS + " Applied to symbols and labels.")] = None,
-    label: Annotated[bool, _d("True adds a centred text label with each member's name below the symbol.")] = True,
-    label_offset_mm: Annotated[float, _d("Distance in millimetres from the symbol's insertion point down to the label.")] = 500,
+    label: Annotated[bool, _d("True adds a centerd text label with each member's name below the symbol.")] = True,
+    label_offset_mm: Annotated[float, _d("Distance in millimeters from the symbol's insertion point down to the label.")] = 500,
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
     """Place a band or crew on stage: people or backline symbols at given points, each with a name label.
@@ -854,8 +854,8 @@ def vw_insert_band(
     return out
 
 
-_EDGE_X = (f"x of the top centre of the flight on the stage edge, in {_UNITS}.")
-_EDGE_Y = (f"y of the top centre of the flight on the stage edge, in {_UNITS}.")
+_EDGE_X = (f"x of the top center of the flight on the stage edge, in {_UNITS}.")
+_EDGE_Y = (f"y of the top center of the flight on the stage edge, in {_UNITS}.")
 _EDGE_ROT = ("Direction in degrees. At 0 the stage is on the +y side and the object descends toward -y; "
              "rotate with the platform, for example 90 for a platform that extends toward -x.")
 
@@ -882,7 +882,7 @@ def vw_insert_stage_ramp(
 ) -> dict:
     """Place a Spotlight Stage Ramp descending from a stage edge.
     Same placement convention as vw_insert_stage_steps: (x, y) is the top
-    centre on the edge, the ramp runs away from the stage along `rotation`.
+    center on the edge, the ramp runs away from the stage along `rotation`.
     One revertible step; the geometry is read back after creation. Returns
     {uuid, center: [x, y, z], size: [w, l, h], class?} (the plan length is
     size[1] at rotation 0)."""
@@ -956,7 +956,7 @@ def vw_insert_stage_steps(
     document: Annotated[str | None, _d(_DOCUMENT)] = None,
 ) -> dict:
     """Place a flight of Spotlight Stage Steps descending from a stage edge.
-    (x, y) is the top centre of the flight on the edge and the flight runs
+    (x, y) is the top center of the flight on the edge and the flight runs
     away from the stage along `rotation`. For decks and steps in one call use
     vw_insert_platform; for a ramp vw_insert_stage_ramp. The default
     'Self-Adjusting' kind is a rental unit with a fixed stringer, so a low

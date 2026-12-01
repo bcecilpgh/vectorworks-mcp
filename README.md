@@ -35,7 +35,7 @@ a screenshot, and run any Vectorworks Python when you need more.
 > - "Move FOH TRUSS units 1–6 to universe 2, starting at address 1."
 > - "Give me a channel hookup as CSV on my Desktop."
 > - "Find Global Truss F34 in the library and hang a 30-foot run upstage at 14 feet, position name US TRUSS."
-> - "Hang eight MAC Ones on US TRUSS at 18-inch centres, units 1 to 8, channels 101 up, purpose Wash."
+> - "Hang eight MAC Ones on US TRUSS at 18-inch centers, units 1 to 8, channels 101 up, purpose Wash."
 > - "Show me the drawing." / "Undo that last change."
 
 ---
@@ -144,14 +144,14 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_list_truss` | Truss inventory: runs grouped by system, pieces in order, total length and weight, broken links flagged |
 | `vw_insert_hoists`, `vw_list_hoists` | Place Spotlight hoists at points with ID, location, function and hook height, data copied from the hoist symbol; rigging inventory with capacities |
 | `vw_insert_stage_decks` | Build a platform or riser from Spotlight Stage Deck objects: columns x rows of a deck size at a height, leg style, purpose |
-| `vw_insert_platform` | Platform and steps in one call: decks plus a flight of Stage Steps centred on a chosen edge, rails, class; one revertible step |
+| `vw_insert_platform` | Platform and steps in one call: decks plus a flight of Stage Steps centerd on a chosen edge, rails, class; one revertible step |
 | `vw_insert_stage_ramp` | A Stage Ramp down from a stage edge, by ramp length or pitch angle, with rails and a down arrow; revertible |
 | `vw_insert_stage_steps` | A flight of Spotlight Stage Steps down from a stage edge: height, step count, rails, purpose |
 | `vw_insert_soft_goods` | A Soft Goods run (curtain, truss border, pipe-and-drape) along a polyline: height, opening, traveler, pipe/track; revertible (not yet run live) |
 | `vw_insert_band` | Band members, crew or backline from people/backline symbols at positions, each with a name label; one revertible step (not yet run live; needs the People/Audio libraries downloaded once) |
 | `vw_insert_lighting_devices` | Hang fixtures from a fixture symbol on a position at a spacing, as real Lighting Devices with unit numbers, channels, purpose; verified after insert |
 | `vw_create_pio` | Place a plug-in object (TrussItem, Lighting Device, positions…) by its parameter names; read and edit its parameters with `vw_get_record` / `vw_set_record` |
-| `vw_apply_class_standard` | A tidy class set with colours and line weights (Lighting-*, Rigging-*, Stage-*, Soft Goods, Audio, Video, Scenery, People, Venue-*, Notes): creates what is missing, optionally restyles the rest; revertible |
+| `vw_apply_class_standard` | A tidy class set with colors and line weights (Lighting-*, Rigging-*, Stage-*, Soft Goods, Audio, Video, Scenery, People, Venue-*, Notes): creates what is missing, optionally restyles the rest; revertible |
 | `vw_create_sheet` | A sheet layer with a viewport of chosen design layers at a scale, classes hidden in it, optional title block with sheet title/number/project; revertible (not yet run live) |
 | `vw_create_layer`, `vw_create_class`, `vw_move_objects`, `vw_delete_objects` | Document housekeeping; all but delete are revertible |
 | `vw_rename_layer`, `vw_delete_layer`, `vw_rename_class`, `vw_delete_class`, `vw_rotate_objects`, `vw_duplicate_objects` | Layer and class lifecycle, rotate and copy; renames, rotations and copies are revertible, deletes refuse while anything is on the layer or in the class |

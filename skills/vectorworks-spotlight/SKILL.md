@@ -145,7 +145,7 @@ after and anything Spotlight overrode.
 ### Platforms and people in one call
 - `vw_insert_platform(width, depth, height, x, y, columns, rows, steps_on="front",
   rails=True, class_name="Stage-Decks", document=)`: decks plus a flight of steps
-  centred on the chosen edge, one revertible step.
+  centerd on the chosen edge, one revertible step.
 - `vw_insert_band(members=[{"symbol", "x", "y", "rotation", "name"}], class_name="People")`
   places people/backline symbols with a name label each. The symbols must be
   in the document first (import from the People / Audio libraries).
@@ -163,7 +163,7 @@ after and anything Spotlight overrode.
 ### Make it look like a drawing
 1. `vw_apply_class_standard("spotlight", document=)`: a consistent class set
    (Lighting-*, Rigging-*, Stage-*, Scenery-Soft Goods, Audio, Video, Scenery, People,
-   Venue-*, Notes) with colours and line weights; `overwrite=True` restyles
+   Venue-*, Notes) with colors and line weights; `overwrite=True` restyles
    classes that already exist. Then put objects in those classes
    (`class_name=` on the insert tools).
 2. `vw_create_sheet(name, layers=[...], scale=48, hide_classes=[...], title=,

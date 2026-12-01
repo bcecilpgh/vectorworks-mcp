@@ -509,7 +509,7 @@ def add_truss_symbol(doc, vs, name="Global Truss F34-300 Straight", length=3000)
     return h
 
 
-def test_truss_run_places_pieces_on_length_centres_linked(doc, fake_vs):
+def test_truss_run_places_pieces_on_length_centers_linked(doc, fake_vs):
     add_truss_symbol(doc, fake_vs)
     out = drawing.vw_insert_truss_run("Global Truss F34-300 Straight", 100, 50, 3, rotation=90,
                                       z=120, position_name="US TRUSS", class_name="Truss")
@@ -593,10 +593,10 @@ def test_list_truss_groups_runs_in_chain_order(doc, fake_vs):
     assert t0["total_weight_kg"] == pytest.approx(3 * 19.05) and t0["linked"] is True
     assert t0["positions"] == ["US"] and t0["symbols"] == ["Global Truss F34-300 Straight"]
     assert [round(p["length"], 1) for p in t0["pieces"]] == [118.1] * 3
-    # the fake reports the insertion point as the centre; pieces start at 0, 118.1, 236.2
+    # the fake reports the insertion point as the center; pieces start at 0, 118.1, 236.2
     assert [round(p["center"][0], 1) for p in t0["pieces"]] == [0, 118.1, 236.2]
     (x0, y0), (x1, y1) = t0["bbox"]
-    # bbox from the fake's "centres" (really the insertion points) +- half a piece
+    # bbox from the fake's "centers" (really the insertion points) +- half a piece
     assert (x0, y0, x1, y1) == pytest.approx((-59.06, -5, 295.28, 5), abs=0.1)
     pcs = [o for o in doc.objects.values() if o["pio"] == "TrussItem" and o["fields"]["TrussSystem"] == "T0"]
     assert [p["uuid"] for p in t0["pieces"]] == [o["uuid"] for o in pcs]
@@ -1243,7 +1243,7 @@ def test_truss_path_fit_center_splits_the_gap_on_each_leg(doc, fake_vs):
     legs = out["legs"]
     assert legs[0]["pieces"] == 8 and legs[0]["gap"] == pytest.approx(41.13, abs=0.05)
     straights = [o for o in truss_items(doc) if o["fields"]["ItemType"] == "Line"]
-    # leg 1: 8 pieces centred in the 986.02 in available from x = 0: start at half the gap
+    # leg 1: 8 pieces centerd in the 986.02 in available from x = 0: start at half the gap
     assert round(straights[0]["x"], 2) == pytest.approx(41.13 / 2, abs=0.02)
     # leg 2: available from y = 13.98 to 1000, pieces start half a gap in
     assert round(straights[8]["y"], 2) == pytest.approx(13.98 + 41.13 / 2, abs=0.02)
@@ -1360,7 +1360,7 @@ def test_delete_class_refuses_used_unless_forced(doc):
         drawing.vw_delete_class("Dimension")
 
 
-def test_rotate_objects_about_their_centre_and_revert(doc):
+def test_rotate_objects_about_their_center_and_revert(doc):
     a = doc._create(3, x=0, y=0)
     b = doc._create(3, x=10, y=0)
     out = drawing.vw_rotate_objects([doc.objects[a]["uuid"], doc.objects[b]["uuid"]], 90)

@@ -69,9 +69,9 @@ or reload it from a job as described in docs/vs-notes.md.
 - `vw_apply_class_standard` is all-or-nothing and checks the created names;
   the standard's "Soft Goods" class is now "Scenery-Soft Goods" (a record
   format of the old name made Vectorworks create "Soft Goods-2").
-- The argument check accepts a colour index for COLOR parameters
+- The argument check accepts a color index for COLOR parameters
   (`SetClPenFore(name, index)` was refused).
-- `vw_screenshot`: the Script Errors alert is recognised at the modal level
+- `vw_screenshot`: the Script Errors alert is recognized at the modal level
   too and carries the text of Vectorworks' "Error Output" file; tool-tip
   sized floating windows are no longer listed as in front.
 - The job trigger refuses at once while the Script Errors alert is up,
@@ -96,7 +96,7 @@ Live-tested on Vectorworks 2026 (31.7). 53 tools.
   and a matching corner piece, one linked system. Truss pieces are now
   placed by their record's start point: the F34 library straights are
   start-based, so `vw_insert_truss_run` used to sit half a piece late with
-  them (tool-made DJ truss pieces were centred).
+  them (tool-made DJ truss pieces were centerd).
 
 - 50 tools instead of 54: `vw_get_record` / `vw_set_record` read and write a
   plug-in object's parameters when no record is named (replaces

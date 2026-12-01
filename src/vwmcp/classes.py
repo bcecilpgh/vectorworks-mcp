@@ -1,7 +1,7 @@
-"""Class standards: named sets of classes with pen/fill colours and line
+"""Class standards: named sets of classes with pen/fill colors and line
 weights (data/class_standards.json), and the pure plan of what applying one
 to a document means (create missing classes; restyle existing ones only when
-asked). Colours are RGB 0-255 here; vwlib converts to Vectorworks' 0-65535."""
+asked). Colors are RGB 0-255 here; vwlib converts to Vectorworks' 0-65535."""
 
 from __future__ import annotations
 

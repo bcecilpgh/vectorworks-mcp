@@ -4,7 +4,7 @@ The platform (see vwlib.insert_stage_decks) has its corner at (x, y), extends
 width*columns along `rotation` degrees and depth*rows at rotation + 90. Edges
 are named in the platform's own frame: "front" is the low-y edge (y_local 0),
 "back" the far edge, "left" x_local 0, "right" the far x edge. The steps
-object (vwlib.insert_stage_steps) is inserted at the top centre of the
+object (vwlib.insert_stage_steps) is inserted at the top center of the
 flight on the edge and, at its rotation 0, has the stage on its +y side and
 descends toward -y; so its rotation is the direction that points *into* the
 platform minus 90.

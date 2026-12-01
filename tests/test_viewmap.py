@@ -2,8 +2,8 @@
 
 Numbers below are the live calibration of 2026-11-20 (VW 2026, MacBook display
 127.5 points/inch, window 1728 pt wide captured at 3456 px): zoom 201.24 % on a
-1:48 layer gave 10.69 px per drawing inch; the view centre (48, 30) sat at the
-centre of the white drawing area, pixel (1609, 1122)."""
+1:48 layer gave 10.69 px per drawing inch; the view center (48, 30) sat at the
+center of the white drawing area, pixel (1609, 1122)."""
 
 import struct
 
@@ -28,7 +28,7 @@ def test_pixels_per_unit_from_display_density_zoom_and_scale():
     assert 1 / m.units_per_pixel == pytest.approx(10.69, abs=0.01)
 
 
-def test_view_centre_maps_to_canvas_centre():
+def test_view_center_maps_to_canvas_center():
     m = mapping()
     assert m.to_pixel(48, 30) == (pytest.approx(1609.0), pytest.approx(1122.0))
     x, y = m.to_world(1609, 1122)
@@ -43,7 +43,7 @@ def test_known_deck_corner_lands_where_it_was_measured():
 
 
 def test_metric_document_uses_units_per_inch():
-    view = {**VIEW, "units_per_inch": 25.4}   # millimetre document: GetUnits()[3] = 25.4 units per inch
+    view = {**VIEW, "units_per_inch": 25.4}   # millimeter document: GetUnits()[3] = 25.4 units per inch
     m = viewmap.Mapping.from_view(view, WINDOW, IMAGE, canvas=CANVAS, points_per_inch=PPI)
     assert 1 / m.units_per_pixel == pytest.approx(10.69 / 25.4, rel=1e-3)
 

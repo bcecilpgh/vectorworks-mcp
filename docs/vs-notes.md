@@ -64,9 +64,9 @@ menu command gets a fresh Python state (module globals don't persist).
   0-65535 components works (`RGBToColorIndex(65535, 0, 0)` = index 1256 on
   this doc; it adds palette entries). In Python `GetClPenFore(name)` and
   `GetClFillFore(name)` return an **(r, g, b) tuple**, not an index.
-  `SetClFPat(name, 1)` + fill colour, `SetClLW(name, mils)` read back as set.
+  `SetClFPat(name, 1)` + fill color, `SetClLW(name, mils)` read back as set.
   `vw_apply_class_standard` created 18 classes with the right line weights
-  and colours (first read-back looked white because the reader converted
+  and colors (first read-back looked white because the reader converted
   the tuple as an index).
 - Feeding that tuple to `ColorIndexToRGB` opened the **"A Script error has
   occurred" alert**: a 324x130 window titled "Vectorworks" at window level 0
@@ -109,8 +109,8 @@ menu command gets a fresh Python state (module globals don't persist).
 - **Screenshot mapping** (`viewmap.py`): Vectorworks' zoom is true size on
   the physical display: pixels per drawing unit = display points/inch
   (`CGDisplayScreenSize`, 127.5 on this MacBook) x capture px per point (2 on
-  Retina) x zoom/100 / (layer scale x units per inch). The view centre
-  (`GetVCenter`) is the centre of the white drawing area (found in the
+  Retina) x zoom/100 / (layer scale x units per inch). The view center
+  (`GetVCenter`) is the center of the white drawing area (found in the
   capture by sampling near-white rows/columns). Verified: a 2x1 platform at
   (0..96, 0..96) at zoom 201 % on 1:48 measured 10.72 px/inch (predicted
   10.69) and its corner landed within 3 px; a second capture matched the
@@ -123,14 +123,14 @@ menu command gets a fresh Python state (module globals don't persist).
   `CreateCustomObjectN("Soft Goods", p, 0, False)` + `SetCustomObjectPath(h,
   polyline)` gives the identical object (extents 123 x 99 x 120) silently.
 - **Stage Ramp** (`vw_insert_stage_ramp`, first live run): 24" stage, 144"
-  ramp with rails: centre (0, -71, 30), size 38.5 x 142 x 60; reverted.
+  ramp with rails: center (0, -71, 30), size 38.5 x 142 x 60; reverted.
 - **Platform** (`vw_insert_platform`): decks at (24, 48) and (72, 48), the
-  "Simple" 3-step flight centred on the front edge at (48, -18), descending
+  "Simple" 3-step flight centerd on the front edge at (48, -18), descending
   -y; one revert removed all three. Inserting selects the new objects
   (Object Info showed "3 Objects"): the composite tools do not restore the
   user's selection yet (`vw_insert_lighting_devices` does).
 - **Band** (`vw_insert_band`): `TextJust(2)`, `TextOrigin`, `CreateText`,
-  `LNewObj` make a centred text under each symbol; 2 symbols + 2 texts,
+  `LNewObj` make a centerd text under each symbol; 2 symbols + 2 texts,
   reverted as one step; `vw_import_resource` revert removed the symbol.
 - **Save As under a tool's feet**: the journal keys entries by document
   name, so after "Untitled 1" was saved as `test_mcp.vwx` the platform entry
@@ -157,7 +157,7 @@ Live 2026-11-21 on test_mcp.vwx (hoist inserted by Michael with the Hoist tool):
   chain). `HiHook`, `LoHook`, `LoadTrim`, `HookToHook` ignore text writes
   ("15 m", "15000"); trims come from a connected truss. `CreateCustomObjectN
   ("BrxHoist", ...)` creates silently. `GetSymLoc` is the insertion point
-  (the bbox centre is offset by the symbol). The hoist symbols
+  (the bbox center is offset by the symbol). The hoist symbols
   (`Libraries/Entertainment/Rigging/Hoists/*.vwx`: Block and Fall, Dead
   Hang, Double Reeve, Euro Standards, Single Reeve) carry a
   **`HoistObjectData`** record (Name, Type, Manufacturer, Motor up or down,
@@ -173,7 +173,7 @@ Live 2026-11-21 on test_mcp.vwx (hoist inserted by Michael with the Hoist tool):
   `BrxTrussItemRecord` of a 2-way corner: `ItemType` "Corner", `CornerType`
   "L_Corner", `Length` 0, `Center X` = what the corner takes from each leg
   (C21: 355 mm, C20: 748.82), `Low` (0,0,0) = the incoming face at the
-  symbol origin, `Bottom` = the outgoing face centre (C21: (355, -355, 0);
+  symbol origin, `Bottom` = the outgoing face center (C21: (355, -355, 0);
   C20: (374.41, -648.5, 0)); the turn angle is `atan2(By, Bx - Center X)`
   (negative = right turn when the piece is placed with the incoming leg
   along +x). A C21 placed at (0,0) rot 0 spans x 0..500 mm, y -355..+145:
@@ -181,16 +181,16 @@ Live 2026-11-21 on test_mcp.vwx (hoist inserted by Michael with the Hoist tool):
   (355, -355). A left turn uses the same piece entered through its Bottom
   face (rotation = heading - 90, insertion at the outgoing leg's start).
   `vw_insert_truss_path` places straights and corners this way; a U with
-  two C21 corners read back as one linked system of 7 pieces, centres on
-  the legs' centre lines (`vw_list_truss`, `vw_render_layers`), reverted.
+  two C21 corners read back as one linked system of 7 pieces, centers on
+  the legs' center lines (`vw_list_truss`, `vw_render_layers`), reverted.
 - **Insertion point of straights.** The F34 library straights have `Low X`
   0: their origin is the start face, so `vw_insert_truss_run` (which assumed
-  centred pieces, as the Insert Truss tool's DJ-truss pieces were) placed
+  centerd pieces, as the Insert Truss tool's DJ-truss pieces were) placed
   them half a piece late (seen in a screenshot). Both truss inserts now put
   the record's `Low` point on the leg (`_insertion_for_low`); a symbol whose
-  origin is its centre must say so through `Low X` = -Length/2. Re-check
+  origin is its center must say so through `Low X` = -Length/2. Re-check
   the DJ truss symbol on the sketch doc with the new rule. `z` raises the
-  piece (`Move3DObj`): the underside sits at z, the 3D centre half the
+  piece (`Move3DObj`): the underside sits at z, the 3D center half the
   truss height above (245.7 in for z = 240 in with a 290 mm truss).
 
 - **Towers.** `TrussItem` has a `Vertical` parameter, and the F34 base
@@ -206,11 +206,11 @@ Live 2026-11-21 on test_mcp.vwx (hoist inserted by Michael with the Hoist tool):
   stacks base, straights and spindle from z, rotates the straights, chains
   them; a 3-piece tower read back 374.25 in (9.5 m) tall, linked. The
   rotation puts the section at x -Height..0 while the plate and spindle
-  are centred at x = +Height/2, so standing pieces are placed one truss
+  are centerd at x = +Height/2, so standing pieces are placed one truss
   height along +x (Michael's zoomed capture showed the spindle beside the
   column before that; after it the sockets sit on the chords). The Object
   Info of a stood-up piece shows Hanging Angle 90 and Trim Height = its z.
-  `vw_list_truss` centres of vertical pieces are off in x (the 3D bbox
+  `vw_list_truss` centers of vertical pieces are off in x (the 3D bbox
   includes the flat 2D part): use the z values.
 
 Earlier reads (2026-11-20):
@@ -271,7 +271,7 @@ Earlier reads (2026-11-20):
 ## View mapping for screenshots (not run live, 2026-11-20)
 
 - `vwlib.view_mapping`: `GetVCenter()`, `ModelPt2DToScreenPt((x, y))` for the
-  centre and centre + 1 unit along x and y, `GetZoom()`, `GetLScale(ActLayer())`,
+  center and center + 1 unit along x and y, `GetZoom()`, `GetLScale(ActLayer())`,
   `GetProjection(ActLayer())`, `GetScreen()`. Assumptions to check live:
   the screen point space (global screen points like the CGWindow bounds that
   `vw_screenshot` reports? window-relative? Retina pixels?), the y direction,
@@ -423,7 +423,7 @@ plot (33 Martin MAC One devices on 4 Light Position Objs and a truss run):
   So read the position's z (`GetSymLoc3D` of the Light Position Obj /
   TrussItem / pipe with that name, `POSITION_PLUGINS`) and `Move3DObj` the
   device to it. Existing devices on "palm NE" sit at the position's z (118)
-  on 17" centres; the Light Position Obj itself has `StartNum`, `Increment`,
+  on 17" centers; the Light Position Obj itself has `StartNum`, `Increment`,
   `Direction`, `Numbering Style`, `TotalHungWeight` fields.
 - The `LDevice_*` functions (`LDevice_Reset`, `LDevice_GetActSym`,
   `LDevice_SetParamStr`, ...) and `HP_ConvertToHangPos`, `SL_Import`/`SL_Export`
@@ -438,9 +438,9 @@ plot (33 Martin MAC One devices on 4 Light Position Objs and a truss run):
 What Spotlight's Insert Truss tool leaves behind, read from a 5-piece
 DJ truss on the user's plot, and reproduced by `vwlib.insert_truss_run`:
 
-- One `TrussItem` per piece, `CenterBased`, `GetSymLoc3D` = piece centre
+- One `TrussItem` per piece, `CenterBased`, `GetSymLoc3D` = piece center
   with z = trim height in document units (120 = 10' on a feet-inches doc;
-  `TrimHeight` field stays 0). Consecutive centres are one symbol length
+  `TrimHeight` field stays 0). Consecutive centers are one symbol length
   apart along the piece's rotation (`GetSymRot`).
 - Dimensions come from the symbol definition's **`BrxTrussItemRecord`**
   (Length/Height/Width in mm, Weight in kg, Type, Section, Connection,
@@ -458,7 +458,7 @@ DJ truss on the user's plot, and reproduced by `vwlib.insert_truss_run`:
   in the run (first piece empty). `TrussSystem` "T<n>", `TrussLine` "1",
   `TrussSystemLineIdent` "T<n>-1"; Insert Truss numbers systems T0, T2…
   with gaps, so pick the lowest unused. `ConStart`/`ConEnd` stayed 0.
-  Michael has no Braceworks licence (2026-11-17), so whether a calculation
+  Michael has no Braceworks license (2026-11-17), so whether a calculation
   accepts the run is unverified and not a goal; the fields match what Insert
   Truss writes.
 - Layers: `vs.CreateLayer(name, 1)` design / `2` sheet (makes it active),
@@ -479,7 +479,7 @@ Some app libraries are download-on-demand (`*.db.proxy`); only present `.vwx`
 files are listed. `Libraries/defaultContent.db` is a plain SQLite index
 (tables `Files` 622 rows: FileName, FilePath, FileOnLineFlag; `Resources`
 20k rows: ResourceName, ResourceType 16 = symbol, Tags, FileID, PNG previews)
-of the default content only; the full online catalogue (`vwlibraries.db`) is
+of the default content only; the full online catalog (`vwlibraries.db`) is
 a proxy here, so people/backline libraries are invisible until downloaded.
 On 2026-11-17 the only people-related file was `Human Figure Textures.vwx`.
 
@@ -489,8 +489,8 @@ On 2026-11-17 the only people-related file was `Human Figure Textures.vwx`.
 regenerates at the end of the creating job (bbox 0 until then: read
 geometry in a follow-up job, `vwlib.object_extents`). Findings:
 
-- **Insertion point is the deck's corner**, not its centre: a 96x48 deck
-  inserted at (0, 0) spans x 0..96, y 0..48, z 0..height (centre (48, 24, 18)).
+- **Insertion point is the deck's corner**, not its center: a 96x48 deck
+  inserted at (0, 0) spans x 0..96, y 0..48, z 0..height (center (48, 24, 18)).
   Rotation 90 turns it so it extends +y by Width and -x by Depth, so
   corner-offset tiling (`vw_insert_stage_decks`) forms a gapless platform.
 - `Width`/`Depth`/`Height` written as "2438.4mm" strings read back as
@@ -506,8 +506,8 @@ geometry in a follow-up job, `vwlib.object_extents`). Findings:
 ## Stage steps (live 2026-11-17)
 
 `vs.CreateCustomObjectN("Stage Steps", (x, y), rot, False)`: the insertion
-point is the **top centre of the flight at the stage edge**; at rotation 0
-the flight is `Treadwidth` wide centred on x and descends toward -y (default
+point is the **top center of the flight at the stage edge**; at rotation 0
+the flight is `Treadwidth` wide centerd on x and descends toward -y (default
 4 ft stage height, 6 steps, 36 in wide, plan depth ~62 in). Writing
 `Stageheight` "609.6mm" + `StepTotal` "3" (with `BuildMethod` "Stage height
 and number of steps") gave a 2 ft flight with a 6 in rise; `RailRight`
@@ -534,7 +534,7 @@ but `CreateCustomObjectN("Stage Deck", ...)` is the plan), `Stage Steps`,
 - Structure: `StgStyle` (Legs-Basic | Legs-Braced | Folding | Deck Only |
   Border | Simple), `LegDia` 75mm, `LegProfile` (Square | Octagonal | Round),
   `LegSpace` 900mm, `LegTotal` (computed), `Additions` (None | Casters |
-  Blocks), colours `TreadColor`/`EdgeColor`/`BorderColor`/`LgFrmColor`.
+  Blocks), colors `TreadColor`/`EdgeColor`/`BorderColor`/`LgFrmColor`.
 - Rails: `RailFront`/`RailBack`/`RailLeft`/`RailRight` (None | Straight |
   Box Open | Box Filled | Toe | Box Filled+Toe), `RailHeight` 900mm,
   `RailProfile`, `RailColor`, `CRailR1`/`CRailR2`/`CRailArc` for round decks.
@@ -563,8 +563,8 @@ but `CreateCustomObjectN("Stage Deck", ...)` is the plan), `Stage Steps`,
 ## Stage ramp (default object read live on 2027, 2026-11-19)
 
 `CreateCustomObjectN("Stage Ramp", (x, y), rot, False)` works like Stage
-Steps: insertion is the **top centre** at the stage edge, the ramp runs
-toward -y at rotation 0, centred on x. Default object: `Type` Legs (popup
+Steps: insertion is the **top center** at the stage edge, the ramp runs
+toward -y at rotation 0, centerd on x. Default object: `Type` Legs (popup
 Legs | Solid | Simple), `BuildMethod` "Ramp Length" (| Pitch Angle | Pitch
 Ratio | Pitch Percent), `Stageheight` 4', `RampLength` 8' (along the
 slope), `Treadwidth` 3', computed `FloorLength` 6.93' (= plan length),
@@ -660,7 +660,7 @@ Keystone's design, MIT). What it catches before Vectorworks sees the call:
   with type codes H/R/I/B/S/P/Q/V/C/F, from the Vectorworks developer-
   scripting stub via Keystone). Only functions whose live docstring
   ("Definition: ... vs.Name(a, b)") has the same parameter count are checked;
-  a point may be one tuple or two numbers, a colour must be one tuple (three
+  a point may be one tuple or two numbers, a color must be one tuple (three
   loose numbers are silently ignored by Vectorworks), a string where a handle
   is expected gets the hint to use `GetObjectByUuid`;
 - functions the stevenmorgan94 sweep (Vectorworks 2027, ~2,800 functions
@@ -862,7 +862,7 @@ reverted; both censuses ended at their baselines.
   view fit by raw Python costs an extra `vw_revert_last` call later.
 - **Tiny floating windows** (four 32 x 27 px and one 723 x 17 px, level 3)
   showed up in `in_front` during a 2026 job; ignored below 50 px now.
-- **Verified on 2027 with no code change:** stage decks (centres, sizes),
+- **Verified on 2027 with no code change:** stage decks (centers, sizes),
   steps, ramp, platform, soft goods (path consumed, pleats + pipe drawn),
   hoists (`BrxHoist` from "Dead Hang 1 Ton Lights": 20 ft hook = 6096 mm,
   1000 kg, 57.76 lb with chain), lighting devices via `library_path` +
@@ -888,7 +888,7 @@ reverted; both censuses ended at their baselines.
   holds the VectorScript error line and the Python traceback.
   `vw_screenshot` now returns its tail as `error_output` next to the alert
   (`in_front`). The alert sat at window level 8 this time (level 0 on
-  2026-11-20); it is recognised by its size and title at any level.
+  2026-11-20); it is recognized by its size and title at any level.
 - **New lifecycle tools, live on 2026 (before the alert) and 2027:** layer
   rename via `SetName(layerHandle, name)` + `GetLName` read-back,
   `RenameClass`, `DelObject(layerHandle)` (deletes the layer's objects

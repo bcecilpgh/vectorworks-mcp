@@ -288,7 +288,7 @@ def test_screenshot_with_mapping_adds_world_coordinates(monkeypatch, tmp_path):
     from vwmcp import viewmap
 
     monkeypatch.setattr(ss, "screenshot", _fake_capture(tmp_path))
-    monkeypatch.setattr(viewmap, "canvas_bbox", lambda path: (50, 40, 450, 360))  # centre (250, 200)
+    monkeypatch.setattr(viewmap, "canvas_bbox", lambda path: (50, 40, 450, 360))  # center (250, 200)
     monkeypatch.setattr(viewmap, "display_points_per_inch", lambda: 96.0)
     monkeypatch.setattr(server, "vw", lambda fn, **kw: {
         "center": [10.0, 20.0], "zoom": 100.0, "layer_scale": 48.0, "units_per_inch": 1.0,

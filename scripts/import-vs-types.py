@@ -15,7 +15,7 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parents[1] / "src" / "vwmcp" / "data" / "vs_types.json"
 CODES = ("H handle, R real, I integer, B boolean, S string, P point (tuple or 2 numbers), "
-         "Q 3D point, V vector, C colour (one (r,g,b) tuple), F callback")
+         "Q 3D point, V vector, C color (one (r,g,b) tuple), F callback")
 
 
 def reduce(index: dict) -> dict:

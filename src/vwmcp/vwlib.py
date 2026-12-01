@@ -339,7 +339,7 @@ def insert_band(members, layer=None, label=True, label_offset_mm=500.0, label_si
     """Place people/backline symbols with an optional name label under each:
     members = [{"symbol", "x", "y", "rotation", "name", "z"}]. Symbols must be
     in the document (import them first). Labels are plain text objects,
-    centred, `label_offset_mm` below the insertion point. All-or-nothing.
+    centerd, `label_offset_mm` below the insertion point. All-or-nothing.
     Not run live yet (2026-11-20): TextJust/TextSize set the state for the
     next CreateText, as the VectorScript reference says."""
     created, out = [], []
@@ -351,7 +351,7 @@ def insert_band(members, layer=None, label=True, label_offset_mm=500.0, label_si
             row = {"name": m.get("name") or m["symbol"], "symbol": m["symbol"],
                    "uuid": info["uuid"], "label_uuid": None}
             if label and row["name"]:
-                vs.TextJust(2)  # centre
+                vs.TextJust(2)  # center
                 if label_size_pt:
                     vs.TextSize(float(label_size_pt))
                 vs.TextOrigin((m["x"], m["y"] - label_offset_mm * _mm_to_doc()))
@@ -645,9 +645,9 @@ def create_class(name):
 
 
 def _rgb255(color):
-    """0-255 RGB from what the class colour getters return. Live 2026-11-20
+    """0-255 RGB from what the class color getters return. Live 2026-11-20
     (VW 2026): GetClPenFore / GetClFillFore return an (r, g, b) tuple with
-    0-65535 components in Python, not a colour index; an index is converted."""
+    0-65535 components in Python, not a color index; an index is converted."""
     if isinstance(color, (tuple, list)):
         r, g, b = color
     else:
@@ -660,7 +660,7 @@ def _color_index(rgb):
 
 
 def class_attrs(names):
-    """Pen/fill colour (RGB 0-255), fill pattern, line weight (mils) and
+    """Pen/fill color (RGB 0-255), fill pattern, line weight (mils) and
     use-graphic flag of classes, keyed by name; {"exists": False} for unknown
     ones. Live 2026-11-20 on VW 2026: GetClFPat 0 means 'no fill'."""
     have = set(list_classes())
@@ -860,7 +860,7 @@ def _plan_center(h):
 
 def rotate_objects(uuids, angle, center=None):
     """Rotate objects in plan by `angle` degrees (counter-clockwise) about
-    `center` (x, y), or about the centre of their combined extents."""
+    `center` (x, y), or about the center of their combined extents."""
     hs = _handles(uuids)
     if center is None:
         cs = [_plan_center(h) for h in hs]
@@ -1049,7 +1049,7 @@ TOP_PLAN_PROJECTIONS = (6,)
 
 
 def view_mapping():
-    """View centre, zoom (percent), layer scale and units per inch of the
+    """View center, zoom (percent), layer scale and units per inch of the
     active layer, for the server's screenshot mapping."""
     cx, cy = vs.GetVCenter()
     layer = vs.ActLayer()
@@ -1222,7 +1222,7 @@ def exec_tracked(code, track=True):
 
 # ---- truss runs ------------------------------------------------------------------
 # Mirrors what Spotlight's Insert Truss tool leaves behind (read live 2026-11-17):
-# TrussItem plug-in objects, centre-based, one per symbol length, linked through
+# TrussItem plug-in objects, center-based, one per symbol length, linked through
 # C_START_UUID, dimensions copied from the symbol's BrxTrussItemRecord (mm),
 # height in the 3D location, grouped by TrussSystem / TrussLine.
 
@@ -1230,7 +1230,7 @@ BRX = "BrxTrussItemRecord"
 
 
 def _mm_to_doc():
-    """Document units per millimetre (GetUnits()[3] is units per inch)."""
+    """Document units per millimeter (GetUnits()[3] is units per inch)."""
     return float(vs.GetUnits()[3]) / 25.4
 
 
@@ -1251,13 +1251,13 @@ def _truss_record(symbol):
             "connection": f("Connection"), "weight_kg": float(f("Weight") or 0),
             # corners (live 2026-11-21): the piece's local frame has the incoming
             # face ("Low") at the origin along +x; "Center X" is what it takes
-            # from each leg; the outgoing face centre is the Bottom point.
+            # from each leg; the outgoing face center is the Bottom point.
             "corner_type": f("CornerType"), "center_mm": float(f("Center X") or 0),
             "bottom_mm": (float(f("Bottom X") or 0), float(f("Bottom Y") or 0)),
             "bottom_valid": f("Bottom Valid") == "True",
             # where the symbol's origin sits relative to its start (Low) face:
             # (0, 0) for the F34 library pieces (live 2026-11-21), so the
-            # insertion point is the start, not the centre.
+            # insertion point is the start, not the center.
             "low_mm": (float(f("Low X") or 0), float(f("Low Y") or 0))}
 
 
@@ -1485,7 +1485,7 @@ def _insert_tower(symbol, rec, x, y, count, z, position_name, system, base_symbo
     rows = []
     # A straight lies along +x with its cross-section at z 0..Height; rotating it
     # -90 degrees about y through its foot stands it up with the section at
-    # x -Height..0. Base plates and spindles are centred at x = +Height/2, so
+    # x -Height..0. Base plates and spindles are centerd at x = +Height/2, so
     # the standing pieces are placed one truss height along +x to share that
     # footprint (live 2026-11-21: Michael's zoomed capture showed the spindle
     # beside the column before this).
@@ -1549,7 +1549,7 @@ def _dim_to_doc(text):
 
 def _dim_to_mm(text):
     """A dimension string ("12 m", "39'4\"", "15000 mm", or a number in
-    document units) as millimetres."""
+    document units) as millimeters."""
     return _dim_to_doc(text) / _mm_to_doc()
 
 
@@ -1629,7 +1629,7 @@ def list_hoists(location=None, layer=None):
             return
         if location is not None and f("Location").casefold() != location.casefold():
             return
-        x, y = vs.GetSymLoc(h)  # the insertion point (the bbox centre is off: live 2026-11-21)
+        x, y = vs.GetSymLoc(h)  # the insertion point (the bbox center is off: live 2026-11-21)
         rows.append({
             "uuid": info["uuid"], "id": f("HoistID"), "symbol": f("HoistName"),
             "location": f("Location"), "function": f("Function"),
@@ -1826,7 +1826,7 @@ def insert_lighting_devices(symbol, x, y, count, spacing=0.0, rotation=0.0, z=No
 
 # ---- stage decks ------------------------------------------------------------------
 # Spotlight's Stage Deck plug-in (internal name "Stage Deck", Plug-ins/Stage
-# Deck.vso). Dimension fields take unit strings; we write millimetres like
+# Deck.vso). Dimension fields take unit strings; we write millimeters like
 # the truss helper. Field names come from the .vso string table.
 
 DECK = "Stage Deck"
@@ -1838,7 +1838,7 @@ def _doc_to_mm(value):
 
 
 def _extent3d(h):
-    """Centre and size of an object's 3D extents, view-independent (GetBBox is
+    """Center and size of an object's 3D extents, view-independent (GetBBox is
     projected in 3D views; live 2026-11-17)."""
     if not hasattr(vs, "Get3DCntr"):
         return None
@@ -1909,15 +1909,15 @@ def refresh_objects(uuids):
 
 
 def object_extents(uuids):
-    """3D centre and size per object (a second job after creation: a new
+    """3D center and size per object (a second job after creation: a new
     plug-in object has no geometry until the creating job ends)."""
     return [dict(uuid=u, **(_extent3d(handle(u)) or {})) for u in uuids]
 
 
 # ---- stage steps ------------------------------------------------------------------
-# Spotlight's Stage Steps plug-in (live 2026-11-17): inserted at the top centre
+# Spotlight's Stage Steps plug-in (live 2026-11-17): inserted at the top center
 # of the flight, at the stage edge; at rotation 0 the flight is Treadwidth
-# wide centred on x and descends in -y. Field names from the .vso string table.
+# wide centerd on x and descends in -y. Field names from the .vso string table.
 
 STEPS = "Stage Steps"
 STEPS_TYPES = ["Self-Adjusting", "Frame Free-Standing", "Solid Free-Standing",
@@ -1928,7 +1928,7 @@ STEPS_TYPES = ["Self-Adjusting", "Frame Free-Standing", "Solid Free-Standing",
 def insert_stage_steps(x, y, stage_height, rotation=0.0, tread_width=None, steps=None,
                        kind="Self-Adjusting", rail_left=False, rail_right=False,
                        stringer_length=None, purpose=None, position=None, layer=None):
-    """One flight of Stage Steps down from a stage edge at (x, y) (top centre
+    """One flight of Stage Steps down from a stage edge at (x, y) (top center
     of the flight), descending away from the stage at rotation-90 degrees
     (rotation 0: stage is +y, steps go -y). Dimensions in document units."""
     if stage_height <= 0:
@@ -2001,7 +2001,7 @@ RAMP_TYPES = ["Legs", "Solid", "Simple"]
 def insert_stage_ramp(x, y, stage_height, rotation=0.0, tread_width=None, ramp_length=None,
                       pitch_angle=None, kind="Legs", rail_left=False, rail_right=False,
                       arrow=False, purpose=None, position=None, layer=None):
-    """One Stage Ramp down from a stage edge at (x, y) (top centre of the
+    """One Stage Ramp down from a stage edge at (x, y) (top center of the
     ramp), descending away from the stage like Stage Steps (rotation 0:
     stage is +y, ramp goes -y). Give ramp_length (along the slope) or
     pitch_angle (degrees); dimensions in document units."""

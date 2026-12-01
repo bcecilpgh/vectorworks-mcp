@@ -10,7 +10,7 @@ A fork of this repo made 2026-10-29, German, architecture-only 2D drawing;
 v0.8.0 on 2026-11-13; 37 tools + 3 doc tools, our Spotlight tools hidden
 behind `VWMCP_SPOTLIGHT=1`. All commits authored as Claude; human name
 Seraphin Ernst in LICENSE/NOTICE. Tested on VW 2026 U7 German (student
-licence); 2027 prepared, not live-tested.
+license); 2027 prepared, not live-tested.
 
 Worth borrowing (file paths are inside that repo):
 
@@ -59,7 +59,7 @@ corrupts its matrix, use `MirrorN(h, dup, p1, p2, True)`;
 `ImportDXFDWGFile(path, True)` imports DWG without a dialog; `AddSurface`
 keeps the first object's attributes, `ClipSurfaceN(a, b)` deletes a;
 `OffsetPolyN` results land on the active layer/class; set `*ByClass` flags
-last because colour setters clear them; line weights in mils;
+last because color setters clear them; line weights in mils;
 `GetObjectByUuid` costs 4.6 ms at 20k objects so build one uuid map with
 `ForEachObject`; `Layer(name)` costs 13 ms so switch once per run; Python
 inside Vectorworks opens files as ASCII, always pass `encoding="utf-8"`;
@@ -110,7 +110,7 @@ crashers. Feed the interactive and crasher lists into `vslint.py`. Small.
 Rust, Windows, single `.exe`, 12 tools, file IPC; trigger posts Ctrl+Shift+B
 into the Vectorworks message queue to run a one-line menu command installed
 via Help > Install Partner Products. 4 stars, the most of any of these. Good
-explanations of dialog and minimised-window states in
+explanations of dialog and minimized-window states in
 `docs/explanation/architecture.md`. Relevant if we build the Windows trigger.
 
 ## BhaveshY/vectorworks-mcp (update)
@@ -122,7 +122,7 @@ window pumped by WM_TIMER, a UI-state gate that auto-dismisses the Home
 screen, update notice and autosave prompt, error codes `vectorworks_busy`,
 `document_changed` (document fingerprint), `script_crashed`. Screenshot
 mapping uses `gSDK->ViewPt2WorldPt` on the export region corners (SDK side).
-Their `vs_lint.py` checks argument types (colour tuples, handle vs string,
+Their `vs_lint.py` checks argument types (color tuples, handle vs string,
 modal-dialog functions). No Spotlight.
 
 ## mrmoj0risin fork (feature/mac-safety-0.2)
@@ -136,7 +136,7 @@ break or the mandatory binding.
 
 ## Glama (glama.ai)
 
-Directory that crawls GitHub. Ours: licence A, quality A, maintenance B,
+Directory that crawls GitHub. Ours: license A, quality A, maintenance B,
 tool quality 3.6/5 scored 2026-10-17 over 17 tools; README mirror from
 2026-10-16; claimed by Michael 2026-11-20 (the only claimed Vectorworks
 server there). `glama.json` at the repo root names the maintainer. The Admin

@@ -131,7 +131,7 @@ def reduce(index: dict) -> dict:
                   "and Function Reference; reduced to type codes by scripts/import-vs-types.py",
         "reduced": date.today().isoformat(), "functions": len(out),
         "codes": "H handle, R real, I integer, B boolean, S string, P point (tuple or 2 numbers), "
-                 "Q 3D point, V vector, C colour (one (r,g,b) tuple), F callback"}, "f": out}
+                 "Q 3D point, V vector, C color (one (r,g,b) tuple), F callback"}, "f": out}
 
 
 if __name__ == "__main__":
@@ -1234,7 +1234,7 @@ In `src/vwmcp/trigger.py` add to `MacTrigger`:
 - [ ] **Step 4: Run the tests**
 
 Run: `uv run pytest tests/test_client.py tests/test_trigger.py tests/test_bridge.py -q`
-Expected: all PASS. Then the whole suite: `uv run pytest -q`; fix anything that constructed `Bridge(timeout=...)` expecting the old single-phase behaviour (search `tests/` for `timeout=` on `make_bridge`/`Bridge(`).
+Expected: all PASS. Then the whole suite: `uv run pytest -q`; fix anything that constructed `Bridge(timeout=...)` expecting the old single-phase behavior (search `tests/` for `timeout=` on `make_bridge`/`Bridge(`).
 
 - [ ] **Step 5: Commit**
 

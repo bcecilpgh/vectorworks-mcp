@@ -373,13 +373,13 @@ def vw_export_geometry(
         "Seconds to wait for Vectorworks once it has taken the job. Default 60."))] = 60,
     attributes: Annotated[bool, Field(description=(
         "True (default): each object also carries `attrs` with its fill (pattern 0 none / 1 "
-        "solid background colour / 2 solid foreground colour, colours as #rrggbb), its pen "
-        "(colour, weight in mils, style) and whether each follows the class (`by_class`). "
+        "solid background color / 2 solid foreground color, colors as #rrggbb), its pen "
+        "(color, weight in mils, style) and whether each follows the class (`by_class`). "
         "False: geometry only."))] = True,
 ) -> dict:
     """Read the 2D geometry of one design layer as numbers, in document units.
 
-    Read-only. Lines and polygons come as points, arcs as centre / radius /
+    Read-only. Lines and polygons come as points, arcs as center / radius /
     angles, texts with origin and string, dimensions with their text; groups
     are descended, plug-in objects (chain dimensions, doors) are one entry
     each. Use it to verify what is really in the file, or to compare fill and
@@ -455,10 +455,10 @@ def vw_render_layers(
     to check drawing work on any layer, visible or hidden; vw_screenshot shows
     the real window instead (and any blocking dialog), vw_export_geometry
     returns the same data as numbers. It is a check picture, not a plot:
-    object colours, solid fills and line weights are shown; hatches, dash
+    object colors, solid fills and line weights are shown; hatches, dash
     styles, opacity and curved polyline segments are not, texts are marked
     with a small cross at their origin, and symbols / plug-in objects are
-    grey boxes. Returns the image."""
+    gray boxes. Returns the image."""
     exported = []
     for name in layers or [None]:
         try:
@@ -823,7 +823,7 @@ def vw_screenshot(
     max_width: Annotated[int, Field(description=(
         "The image is shrunk to at most this many pixels wide. Default 1600."))] = 1600,
     mapping: Annotated[bool, Field(description=(
-        "True: run one small job to read the view (centre, zoom, layer scale) and return "
+        "True: run one small job to read the view (center, zoom, layer scale) and return "
         "`mapping`, so a pixel in the picture can be turned into drawing coordinates with "
         "vw_point_to_world (exact in Top/Plan views only). Default False: no job at all."))] = False,
 ) -> list[Image | TextContent]:

@@ -1,6 +1,6 @@
 {
 "_meta": {
-"codes": "H handle, R real, I integer, B boolean, S string, P point (tuple or 2 numbers), Q 3D point, V vector, C colour (one (r,g,b) tuple), F callback",
+"codes": "H handle, R real, I integer, B boolean, S string, P point (tuple or 2 numbers), Q 3D point, V vector, C color (one (r,g,b) tuple), F callback",
 "functions": 3142,
 "reduced": "2026-11-20",
 "source": "Keystone vs_index.json (seraphinernst4/vectorworks-2d-mcp, MIT), built 2026-10-31 from the Vectorworks developer-scripting vs.py stub and Function Reference; reduced to type codes by scripts/import-vs-types.py"
