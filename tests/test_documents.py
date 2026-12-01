@@ -1,5 +1,7 @@
 """vw_list_documents / vw_switch_document (AppleScript mocked)."""
 
+import os
+
 import pytest
 
 from vwmcp import documents
@@ -14,7 +16,7 @@ def fake_vw(monkeypatch, tmp_path):
 
     def fake(script, *args):
         if args:  # open <path>: an open document comes to the front, a closed file opens
-            name = args[0].rsplit("/", 1)[1]
+            name = os.path.basename(args[0])  # Windows paths use backslashes
             if name in state["windows"]:
                 state["windows"].remove(name)
             state["windows"].insert(0, name)

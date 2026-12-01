@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 
 from vwmcp import app, doctor, install
@@ -13,7 +14,8 @@ def setup_home(tmp_path, bridge_version=None, desktop=True, code=True):
         if bridge_version != app.EXPECTED_BRIDGE_VERSION:
             p = target / "vwmcp_bridge.py"
             p.write_text(p.read_text().replace(app.EXPECTED_BRIDGE_VERSION, bridge_version))
-    entry = {"mcpServers": {"vectorworks": {"command": "/bin/sh", "args": ["x"]}}}
+    # a command that exists on every platform: /bin/sh does not on Windows
+    entry = {"mcpServers": {"vectorworks": {"command": sys.executable, "args": ["x"]}}}
     if desktop:
         cfg = doctor.claude_desktop_config(home, "darwin")
         cfg.parent.mkdir(parents=True)
@@ -35,7 +37,7 @@ def test_all_good(tmp_path):
     home = setup_home(tmp_path, bridge_version=app.EXPECTED_BRIDGE_VERSION)
     checks = run(home, home / ".vwmcp")
     assert all(c.ok for c in checks.values()), {n: c.detail for n, c in checks.items()}
-    assert "/bin/sh x" in checks["claude_desktop"].detail
+    assert f"{sys.executable} x" in checks["claude_desktop"].detail
 
 
 def test_bridge_missing_and_outdated(tmp_path):
@@ -124,8 +126,8 @@ def test_config_entry_is_matched_by_version(tmp_path):
     c = run(home, tmp_path / "x", vw_version="2027")["claude_code"]
     assert c.ok is False and "no server for Vectorworks 2027" in c.detail and "vectorworks-2027" in c.fix
     both = {"mcpServers": {
-        "vectorworks": {"command": "/bin/sh", "args": ["x"]},
-        "vectorworks-2027": {"command": "/bin/sh", "args": ["x"], "env": {"VWMCP_VW_VERSION": "2027"}}}}
+        "vectorworks": {"command": sys.executable, "args": ["x"]},
+        "vectorworks-2027": {"command": sys.executable, "args": ["x"], "env": {"VWMCP_VW_VERSION": "2027"}}}}
     (home / ".claude.json").write_text(json.dumps(both))
     assert "'vectorworks-2027'" in run(home, tmp_path / "x", vw_version="2027")["claude_code"].detail
     assert "'vectorworks'" in run(home, home / ".vwmcp")["claude_code"].detail
