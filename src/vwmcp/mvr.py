@@ -64,6 +64,22 @@ def parse_address(text: str) -> tuple[int, int] | None:
     return uni, addr
 
 
+def gdtf_id_unused(rows, present=None) -> bool:
+    """True when 'GDTF Fixture Type ID' is 0 on every device although the
+    devices are linked (a GDTF name together with a fixture mode). Live
+    2026-11-27 (Vectorworks 2027, German, Windows): the id was never populated,
+    so there it cannot tell a linked fixture from a typed-in name. A document
+    where nothing is linked yet keeps the id check: typed-in names carry no
+    mode. `present` is the set of fields in the document, when known."""
+    if present is not None and "Fixture Mode" not in present:
+        return False
+    if not rows or any(str(r.get("GDTF Fixture Type ID", "0")).strip() not in ("", "0")
+                       for r in rows):
+        return False
+    return any(str(r.get("GDTF Fixture Name", "")).strip()
+               and str(r.get("Fixture Mode", "")).strip() for r in rows)
+
+
 def _int(text, default=1) -> int:
     try:
         return int(float(str(text).strip()))
@@ -141,18 +157,17 @@ def run_checks(data: dict) -> dict:
           "No GDTF fixture type: these export without geometry or channel layout. Pick a "
           "GDTF fixture in the Object Info palette (typing a name into the field does not link it).")
     if active("gdtf_unlinked"):
-        populated = data.get("gdtf_id_populated")
-        if populated is None:
-            populated = any(str(r.get("GDTF Fixture Type ID", "0")).strip() not in ("", "0")
-                            for r in rows)
-        if rows and not populated:
+        unused = data.get("gdtf_id_unused")
+        if unused is None:
+            unused = gdtf_id_unused(rows, present)
+        if unused:
             # Live 2026-11-27 (VW 2027, German): the id stays 0 on every linked
-            # device; only a document that populates it can tell linked from typed.
+            # device; the fixture mode shows the link instead.
             issues.append({"check": "field_unused", "severity": WARNING,
-                           "message": "GDTF Fixture Type ID is 0 on every device (seen on "
-                                      "a Vectorworks 2027 Windows plot): the unlinked check "
-                                      "is skipped; a GDTF fixture mode and channel count "
-                                      "show the link instead.",
+                           "message": "GDTF Fixture Type ID is 0 on every device although "
+                                      "the fixtures carry a GDTF mode (seen on a Vectorworks "
+                                      "2027 Windows plot): the unlinked check is skipped; the "
+                                      "fixture mode and channel count show the link instead.",
                            "devices": []})
         else:
             add("gdtf_unlinked",

@@ -919,7 +919,9 @@ reverted; both censuses ended at their baselines.
 - Vectorworks 2027 32.1.0, German, Windows 11: `GDTF Fixture Type ID` and
   `GDTF Fixture Custom ID` are "0" on all 247 GDTF devices while `GDTF Fixture
   Mode` (e.g. "Mode 1 - Standard 16 bit.Robin Forte") and `Num Channels` (54)
-  are set. `vw_mvr_check` therefore skips `gdtf_unlinked` for such a document.
+  are set. `vw_mvr_check` therefore skips `gdtf_unlinked` for such a document,
+  but only when some device with a GDTF name also has a fixture mode: a plot
+  where every name is typed in and no mode is chosen keeps the check.
 - The document has no `Fixture ID` field, only `FixtureID`, which holds the
   fixture type name (as on the BL plot).
 - `ForEachObject` with criteria and a direct `FLayer/FInLayer/NextObj` walk

@@ -211,11 +211,31 @@ def test_gdtf_type_id_never_populated_skips_the_unlinked_check():
     assert "field_unused" not in checks(out2)
 
 
-def test_gdtf_id_populated_flag_overrides_the_row_subset():
+def test_gdtf_id_unused_flag_overrides_the_row_subset():
     rows = [{**device(uuid=u), "GDTF Fixture Type ID": "0"} for u in ("a", "b")]
-    out = mvr.run_checks(data(rows) | {"gdtf_id_populated": True})
+    out = mvr.run_checks(data(rows) | {"gdtf_id_unused": False})
     assert [d["uuid"] for d in issue(out, "gdtf_unlinked")["devices"]] == ["a", "b"]
     assert "field_unused" not in checks(out)
-    out = mvr.run_checks(data(rows) | {"gdtf_id_populated": False})
+    out = mvr.run_checks(data(rows) | {"gdtf_id_unused": True})
     assert issue(out, "field_unused")["severity"] == "warning"
     assert "gdtf_unlinked" not in checks(out)
+
+
+def test_gdtf_ids_all_zero_without_any_mode_keeps_the_unlinked_check():
+    # Nothing linked yet: every name typed in, no fixture mode anywhere. The
+    # zero ids are real, not an unpopulated field, so the check must fire.
+    rows = [{**device(uuid=u, mode=""), "GDTF Fixture Type ID": "0"} for u in ("a", "b")]
+    out = mvr.run_checks(data(rows))
+    assert [d["uuid"] for d in issue(out, "gdtf_unlinked")["devices"]] == ["a", "b"]
+    assert "field_unused" not in checks(out)
+    assert out["ok"] is False
+    # one linked device (mode set) among typed ones, ids all 0: the field is unused
+    rows[0]["Fixture Mode"] = "Standard"
+    out = mvr.run_checks(data(rows))
+    assert "gdtf_unlinked" not in checks(out) and "field_unused" in checks(out)
+    assert [d["uuid"] for d in issue(out, "no_mode")["devices"]] == ["b"]  # still caught
+    # without the Fixture Mode field there is no evidence of linking: old rule
+    fields = [f for f in ALL_FIELDS if f != "Fixture Mode"]
+    out = mvr.run_checks(data(rows, fields=fields))
+    assert "gdtf_unlinked" in checks(out) and "field_unused" not in checks(out)
+    assert mvr.gdtf_id_unused([], set(ALL_FIELDS)) is False

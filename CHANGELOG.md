@@ -29,10 +29,12 @@ Windows: MCP Listen
 Plan checks
 
 - `vw_mvr_check`: on a document where `GDTF Fixture Type ID` is 0 on every
-  device (seen on Vectorworks 2027, German, Windows) the `gdtf_unlinked`
-  check is skipped with one `field_unused` warning instead of flagging every
-  linked device; a non-zero id anywhere keeps the old rule. The note stays
-  out of `summary` and off empty documents. On the same plot the summary lost
+  device although the fixtures carry a GDTF mode (seen on Vectorworks 2027,
+  German, Windows) the `gdtf_unlinked` check is skipped with one
+  `field_unused` warning instead of flagging every linked device; a non-zero
+  id anywhere, or a document with no fixture mode set at all (nothing linked
+  yet), keeps the old rule. The note stays out of `summary` and off empty
+  documents. On the same plot the summary lost
   `gdtf_unlinked: 247` and now reads `{no_gdtf: 26, unpatched: 12, address_overlap: 2,
   no_position: 2, position_without_object: 271}` plus the note. The decision is made on the whole document, also when `position`
   filters the check to one position.

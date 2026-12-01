@@ -228,18 +228,15 @@ def vw_mvr_check(
     document lacks, whose checks were skipped, and a "field_unused" issue names a
     check skipped
     because its field is never populated (GDTF Fixture Type ID is 0 on every
-    device). Fix findings with
+    device although the fixtures carry a GDTF mode). Fix findings with
     vw_set_lighting_device_fields (Fixture ID, UniverseAddress, Position,
     Fixture Mode), the Object Info palette (GDTF fixture) or by importing a
     hybrid symbol (vw_list_library, vw_import_resource), then check
     again.
     """
     data = vw("mvr_data")
-    all_rows = data["devices"]
-    if any("GDTF Fixture Type ID" in r for r in all_rows):
-        # decided on the whole document, so the position filter cannot change it
-        data["gdtf_id_populated"] = any(
-            str(r.get("GDTF Fixture Type ID", "0")).strip() not in ("", "0") for r in all_rows)
+    # decided on the whole document, so the position filter cannot change it
+    data["gdtf_id_unused"] = mvr.gdtf_id_unused(data["devices"], set(data.get("fields", [])))
     if position is not None:
         data["devices"] = [r for r in data["devices"] if r.get("Position", "") == position]
     out = mvr.run_checks(data)
