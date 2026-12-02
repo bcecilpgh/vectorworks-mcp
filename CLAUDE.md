@@ -5,7 +5,9 @@ Public repo: https://github.com/giorgiomoroder/vectorworks-mcp (MIT).
 Status: **v0.2.1 beta**, tested on Vectorworks 2026 (Update 3 and 31.7; English,
 Spotlight) and 2027 (32.1.1, English; full live pass of every insert, list,
 check and revert tool on 2026-11-25, see vs-notes "Live findings
-2026-11-25"; a contributor runs it on 2027 German) on macOS. Read `docs/architecture.md` and `docs/vs-notes.md`
+2026-11-25") on macOS; on Windows through the **MCP Listen** dialog
+(contributed and live-tested by M4dm0nky on Windows 11, 2027 32.1.0 German,
+merged 2026-12-01). Read `docs/architecture.md` and `docs/vs-notes.md`
 before changing anything that touches Vectorworks.
 
 ## Layout
@@ -99,7 +101,8 @@ before changing anything that touches Vectorworks.
   "Error Output" file (`error_output`), so the error can be read without
   clicking.
 - `scripts/install-macos.sh`: one-line installer (uv, bridge, Claude Desktop + Code config).
-  `scripts/install-windows.ps1` is experimental and untested.
+  `scripts/install-windows.ps1` parses under PowerShell 5.1 but has not been run
+  live; the Windows tester installed from a checkout with `uv run vwmcp install-plugin`.
 
 ## Hard rules (learned by crashing the user's Vectorworks)
 
@@ -292,13 +295,24 @@ plot the same day. Still unverified: the `.mcpb` install in Claude Desktop, hois
 
 Beta hardening:
 - [ ] Gather tester reports (issue forms: bug + "works on my setup", label `compatibility`).
+      First outside tester 2026-11-27: M4dm0nky, Windows 11, 2027 German, a 273-device
+      production plot (PRs #5 and #6, merged 2026-12-01). Open asks: does the suite pass
+      clean on Windows after the fixture fix, does the bundled `MCP Listen.vsm` load on a
+      second machine.
 - [ ] Other VW versions: add majors to `app.TESTED_VW_MAJORS` only after live testing;
       `VWMCP_APP` env var covers the app name.
-- [ ] Non-English VW: menu category names differ in README steps; check that
-      `DoMenuTextByName` works with the English command name we create.
-- [ ] Windows trigger (none today; user runs MCP Run Job by hand). Design and
-      prior-art notes in `docs/windows-listener-notes.md`: a modal dialog with
-      `RegisterDialogForTimerEvents` polling the jobs folder ("MCP Listen").
+- [~] Non-English VW: menu category names differ in README steps; check that
+      `DoMenuTextByName` works with the English command name we create. On 2027
+      German (2026-11-27): Lighting Device field names are English, so nothing in
+      `vwlib`/`mvr` needed localizing; the Windows path does not use `DoMenuTextByName`.
+- [x] Windows trigger (2026-11-27, live, PR #5): `vwmcp_bridge.listen()` behind the
+      **MCP Listen** menu command, a modal dialog whose timer ticks drain the jobs
+      folder; `install-plugin` bundles `MCP Listen.vsm` on win32. Still macOS-only:
+      `vw_screenshot` and the document tools. Vectorworks caches the imported bridge
+      module, so a reinstall needs a Vectorworks restart. Notes and live findings in
+      `docs/windows-listener-notes.md`.
+- [x] Windows test suite (2026-12-01): the doctor and documents fixtures assumed
+      `/bin/sh` and forward-slash paths; fixed blind, awaiting the tester's confirmation.
 - [ ] `LDevice_*` functions: find real signatures (currently avoided).
 - [x] Stale `~/.vwmcp/results/*.json`: `vwmcp doctor --fix` removes them (2026-11-17).
 - [ ] Undo menu label: `vs.NameUndoEvent` has no visible effect; investigate.
