@@ -101,6 +101,10 @@ def _read(bridge: Bridge, operation: str, target: dict, stage: dict, receipt_pat
     return result
 
 
+# Keys the native stage writer publishes only after it wrote the ownership receipt, whatever the status.
+_WORKSHEET_CLAIM_KEYS = ("worksheet_uuid", "worksheet_name", "worksheet_cells", "staging_census", "cleanup_error")
+
+
 def _owned_worksheet(stage: dict, owned: dict | None) -> str | None:
     """Return the raw worksheet UUID that a well-formed ownership receipt names."""
     if (not isinstance(owned, dict) or owned.get("worksheet_name") != stage["temporary_worksheet_name"]
@@ -188,17 +192,21 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
             patch["operation_error"] = "The worksheet result lacks the pinned drawing and layer identity"
             status = None
     if verb == "stage":
+        # The bridge refuses with not_staged only before CreateWS, so before any receipt;
+        # keep the binding for the genuine evidence.
+        if declared == "not_staged" and evidence.owned is not None:
+            raise StageEvidenceConflict("The not_staged result conflicts with an ownership receipt")
         owned = "worksheet_uuid" in patch
-        # A stage outcome names a worksheet only after the bridge wrote its ownership receipt;
-        # judge the claim by the declared status, not the context downgrade, and by either key.
+        # A stage outcome carries any of these keys only after the bridge wrote its ownership
+        # receipt; judge the claim by the declared status, not the context downgrade, and by any key.
         claimed = (declared in ("ready", "cleaned")
-                   or any(key in outcome for key in ("worksheet_uuid", "worksheet_name")))
+                   or any(key in outcome for key in _WORKSHEET_CLAIM_KEYS))
         # Keep the binding so a restored receipt can settle this exact operation later.
-        if not owned and not (status == "not_staged" and evidence.owned is None):
+        if not owned and status != "not_staged":
             raise StageEvidenceConflict("The worksheet result lacks exact ownership evidence")
         if claimed and (not owned or outcome.get("worksheet_uuid") != patch["worksheet_uuid"]):
             raise StageEvidenceConflict("The worksheet result and its ownership receipt disagree")
-        if status == "not_staged" and not evidence.owned:
+        if status == "not_staged":
             patch["phase"] = "not_staged"
         elif status == "ready" and owned:
             if (outcome.get("worksheet_uuid") == patch["worksheet_uuid"]

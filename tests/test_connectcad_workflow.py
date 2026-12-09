@@ -1,7 +1,9 @@
 import json
+import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -701,6 +703,193 @@ def test_not_staged_result_naming_a_worksheet_keeps_the_drawing_reserved(rig, cl
     assert rig.stage()["status"] == "ready"
 
 
+def _raw_row(store, stage_id):
+    with closing(sqlite3.connect(store.database.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT file_key, phase, revision, payload FROM stages WHERE stage_id=?",
+                          (stage_id,)).fetchone()
+
+
+def _genuine_refusal(result, stage, shape):
+    """Rebuild a native refusal from before CreateWS, which never names a worksheet."""
+    if shape == "early":
+        # The exact key set of the native early refusal in _connectcad_sheet_mutation.
+        return {"status": "not_staged", "stage_id": stage["stage_id"], "document": result["document"],
+                "error": "The active design layer differs from the pinned layer"}
+    # _connectcad_stage_sheet refusing after it read the context and the pair.
+    refusal = {key: result[key] for key in ("document", "layer", "layer_uuid", "signal")}
+    refusal.update(stage_id=stage["stage_id"], circuit_number=stage["circuit_number"],
+                   source=stage["source"], destination=stage["destination"],
+                   status="not_staged", error="A reserved worksheet name is unavailable")
+    return refusal
+
+
+def _assert_contradiction_held(rig, bound, result, error):
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert bound["phase"] == "staging" and bound["verb"] == "stage" and bound["job_id"]
+    assert error in result["error"]
+    row = _raw_row(rig.store, bound["stage_id"])
+    for _ in range(2):
+        assert rig.store.active(rig.target["path"]) == bound
+        assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+        assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+        assert _raw_row(rig.store, bound["stage_id"]) == row
+    blocked = rig.stage()
+    assert blocked["stage_id"] == bound["stage_id"] and blocked["status"] == "pending_result"
+    assert _raw_row(rig.store, bound["stage_id"]) == row
+    assert rig.calls == calls_before
+    return calls_before
+
+
+def _restore_terminal(rig, bound, outcome):
+    terminal = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "terminal")
+    write_evidence(terminal, dict(evidence_identity(bound), outcome=outcome))
+
+
+def _assert_genuine_refusal_releases(rig, bound, refusal, calls_before):
+    _restore_terminal(rig, bound, refusal)
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "not_staged"
+    released = rig.store.get(bound["stage_id"])
+    assert released["phase"] == "not_staged" and "worksheet_uuid" not in released
+    assert released["operation_id"] is None and released["job_id"] is None and released["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.store.active(rig.target["path"]) is None
+    assert rig.calls == calls_before
+    assert rig.stage()["status"] == "ready"
+
+
+def _assert_restored_ownership_settles(rig, bound, saved, outcome, calls_before):
+    """Restore receipt A and a genuine ready or unresolved outcome, then clean up normally."""
+    write_evidence(saved["path"], saved["receipt"])
+    _restore_terminal(rig, bound, outcome)
+    response = rig.action(bound["stage_id"], "authorize")
+    assert response["status"] == ("invalid_request" if outcome["status"] == "ready" else "unresolved")
+    assert rig.calls == calls_before
+    settled = rig.store.get(bound["stage_id"])
+    assert settled["phase"] == outcome["status"]
+    assert settled["worksheet_uuid"] == saved["receipt"]["worksheet_uuid"]
+    assert settled["ownership_operation_id"] == bound["operation_id"]
+    assert settled["operation_id"] is None and settled["job_id"] is None and settled["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    cleaned = rig.action(bound["stage_id"], "cleanup")
+    assert cleaned["status"] == "cleaned" and cleaned["worksheet_uuid"] == settled["worksheet_uuid"]
+    expected = ["cleanup"] if outcome["status"] == "ready" else ["inspect_sheet", "cleanup"]
+    assert rig.calls[len(calls_before):] == expected
+    assert rig.store.active(rig.target["path"]) is None
+    assert rig.stage()["status"] == "ready"
+
+
+def _keep_or_damage_ownership(rig, stage, ownership, saved):
+    if ownership == "exact":
+        path = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
+        saved.update(stage=stage, path=path, receipt=json.loads(path.read_text()))
+    else:
+        _damage_ownership(rig.store, stage, ownership, saved)
+
+
+# Native writes the owned receipt only after CreateWS, when the result can no longer be not_staged.
+_NOT_STAGED_OWNERSHIP = ("exact", "conflicting_uuid", "invalid_names", "malformed_uuid",
+                         "non_string_uuid", "nil_uuid", "spelling-uppercase")
+
+
+@pytest.mark.parametrize("recovery", ["early", "stage_sheet", "ready"])
+@pytest.mark.parametrize("ownership", _NOT_STAGED_OWNERSHIP)
+def test_not_staged_result_beside_an_ownership_receipt_keeps_the_drawing_reserved(rig, ownership, recovery):
+    saved = {}
+
+    def report(result):
+        saved["ready"] = dict(result)
+        saved["refusal"] = _genuine_refusal(result, saved["stage"], "early" if recovery == "ready" else recovery)
+        result.clear()
+        result.update(saved["refusal"])
+
+    rig.mutate_hook = lambda stage: _keep_or_damage_ownership(rig, stage, ownership, saved)
+    rig.outcome_hook = report
+    bound_result = rig.stage()
+    bound = saved["stage"]
+    calls_before = _assert_contradiction_held(rig, bound, bound_result, "ownership receipt")
+
+    rig.mutate_hook = rig.outcome_hook = None
+    if recovery == "ready":
+        _assert_restored_ownership_settles(rig, bound, saved, saved["ready"], calls_before)
+    else:
+        saved["path"].unlink()
+        _assert_genuine_refusal_releases(rig, bound, saved["refusal"], calls_before)
+
+
+# Fields _connectcad_stage_sheet publishes only after the owned receipt (and after the worksheet
+# UUID), so each is a worksheet claim; key presence counts, whatever the value.
+_CREATION_FIELD_VALUES = {
+    "worksheet_cells": {"native": [["MCP-0000000000000000"]], "none": None, "empty": []},
+    "staging_census": {"native": {"other-circuit": {"layer": "Other Layer", "fields": {"Number": "C-1"}}},
+                       "none": None, "empty": {}},
+    "cleanup_error": {"native": "The owned worksheet still exists after deletion", "none": None, "empty": ""},
+}
+_CREATION_FIELD_PARAMS = [
+    pytest.param(field, value, id=f"{field}-{kind}")
+    for field, values in _CREATION_FIELD_VALUES.items() for kind, value in values.items()
+]
+
+
+@pytest.mark.parametrize("shape", ["early", "stage_sheet"])
+@pytest.mark.parametrize(("field", "value"), _CREATION_FIELD_PARAMS)
+def test_not_staged_result_carrying_worksheet_creation_fields_keeps_the_drawing_reserved(
+        rig, field, value, shape):
+    saved = {}
+
+    def lose_ownership(stage):
+        rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned").unlink()
+        saved["stage"] = stage
+
+    def report(result):
+        saved["refusal"] = _genuine_refusal(result, saved["stage"], shape)
+        result.clear()
+        result.update(saved["refusal"], **{field: value})
+
+    rig.mutate_hook = lose_ownership
+    rig.outcome_hook = report
+    bound_result = rig.stage()
+    bound = saved["stage"]
+    calls_before = _assert_contradiction_held(rig, bound, bound_result, "disagree")
+
+    rig.mutate_hook = rig.outcome_hook = None
+    _assert_genuine_refusal_releases(rig, bound, saved["refusal"], calls_before)
+
+
+@pytest.mark.parametrize("recovery", ["ready", "unresolved", "not_staged"])
+@pytest.mark.parametrize("ownership", ["exact", "conflicting_uuid"])
+@pytest.mark.parametrize(("field", "value"), _CREATION_FIELD_PARAMS)
+def test_unresolved_result_carrying_a_worksheet_creation_field_needs_agreeing_ownership(
+        rig, field, value, ownership, recovery):
+    saved = {}
+
+    def report(result):
+        saved["ready"] = dict(result)
+        # The native unresolved result after a failed removal of the owned worksheet A.
+        saved["unresolved"] = {key: item for key, item in result.items() if key != "staging_census"}
+        saved["unresolved"].update(status="unresolved", error="The circuit census changed",
+                                   cleanup_error="The owned worksheet still exists after deletion")
+        saved["refusal"] = _genuine_refusal(result, saved["stage"], "stage_sheet")
+        # The claim keeps one post-creation field but drops the worksheet UUID and name.
+        for key in ("staging_census", "worksheet_uuid", "worksheet_name"):
+            result.pop(key)
+        result.update(status="unresolved", error="Interrupted worksheet setup", **{field: value})
+
+    rig.mutate_hook = lambda stage: _keep_or_damage_ownership(rig, stage, ownership, saved)
+    rig.outcome_hook = report
+    bound_result = rig.stage()
+    bound = saved["stage"]
+    calls_before = _assert_contradiction_held(rig, bound, bound_result, "disagree")
+
+    rig.mutate_hook = rig.outcome_hook = None
+    if recovery == "not_staged":
+        saved["path"].unlink()
+        _assert_genuine_refusal_releases(rig, bound, saved["refusal"], calls_before)
+    else:
+        _assert_restored_ownership_settles(rig, bound, saved, saved[recovery], calls_before)
+
+
 _MISSING = object()
 _UNRECOGNIZED_STATUSES = {
     "missing": _MISSING, "null": None, "trailing_space": "ready ", "leading_space": " ready",
@@ -719,8 +908,9 @@ def test_unrecognized_terminal_status_cannot_consume_ownership(rig, status):
 
     def report(result):
         saved["outcome"] = dict(result)
-        result.pop("worksheet_uuid")
-        result.pop("worksheet_name")
+        # Drop every worksheet claim key so only the status check can hold the binding.
+        for key in ("worksheet_uuid", "worksheet_name", "staging_census"):
+            result.pop(key)
         if _UNRECOGNIZED_STATUSES[status] is _MISSING:
             result.pop("status")
         else:
