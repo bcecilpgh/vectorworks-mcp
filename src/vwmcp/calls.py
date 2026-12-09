@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from importlib import resources
 
 from vwmcp.client import Bridge
@@ -26,7 +27,10 @@ def raise_for_result(res: dict) -> dict:
 
 
 def call_result(bridge: Bridge, fn: str, timeout: float | None = None,
-                document: dict | None = None, allow_dialogs: bool = False, **kwargs) -> dict:
+                document: dict | None = None, allow_dialogs: bool = False, *,
+                before_prepare: Callable[[str], None] | None = None,
+                before_publish: Callable[[str], None] | None = None,
+                retain_result: bool = False, **kwargs) -> dict:
     """Run vwlib.<fn>(**kwargs) in Vectorworks; return the full bridge result
     (value, stdout, ...). Raises VWError if the helper itself raised.
 
@@ -36,7 +40,14 @@ def call_result(bridge: Bridge, fn: str, timeout: float | None = None,
     # json.dumps -> repr gives a Python string literal, safe for any content.
     tail = f"import json as _json\nresult = {fn}(**_json.loads({json.dumps(kwargs)!r}))\n"
     opts = {"timeout": timeout, "document": document, "allow_dialogs": allow_dialogs}
-    if bridge.supports_libs():
+    if before_prepare is not None:
+        opts["before_prepare"] = before_prepare
+    if before_publish is not None:
+        opts["before_publish"] = before_publish
+    if retain_result:
+        opts["retain_result"] = True
+    tracked = retain_result or before_prepare is not None or before_publish is not None
+    if not tracked and bridge.supports_libs():
         res = bridge.run(tail, libs=[bridge.lib_ref("vwlib", VWLIB_SOURCE)], **opts)
     else:
         res = bridge.run(f"{VWLIB_SOURCE}\n{tail}", **opts)

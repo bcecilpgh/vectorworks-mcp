@@ -33,9 +33,16 @@ def test_tools_off_groups():
     assert "vw_export_geometry" not in off and "vw_ping" not in off
 
 
+def test_tools_off_connectcad_hides_all_tools():
+    assert sorted(config.tools_off({"VWMCP_TOOLS_OFF": " ConnectCAD "})) == [
+        "vw_connectcad_circuit_stage", "vw_get_connectcad_schematic", "vw_stage_connectcad_circuit",
+        "vw_trace_connectcad_signal",
+    ]
+
+
 def test_every_grouped_tool_exists():
     from vwmcp.app import mcp
-    from vwmcp.tools import drawing, generic, spotlight  # noqa: F401
+    from vwmcp.tools import connectcad, drawing, generic, spotlight  # noqa: F401
 
     names = {t.name for t in mcp._tool_manager.list_tools()}
     for group, tools in config.TOOL_GROUPS.items():

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vwmcp import app, config, install
-from vwmcp.client import DEFAULT_ROOT
+from vwmcp.client import DEFAULT_ROOT, is_protected_job_artifact
 
 STALE_RESULT_AGE = 60 * 60  # results nobody collected (server timed out / died)
 STALE_JOB_AGE = 10 * 60  # jobs far older than any server timeout
@@ -178,7 +178,14 @@ def check_vectorworks(uptime: float | None, app_name: str, platform: str) -> Che
 def _older_than(folder: Path, pattern: str, age: float, now: float) -> list[Path]:
     if not folder.exists():
         return []
-    return [p for p in folder.glob(pattern) if now - p.stat().st_mtime > age]
+    stale = []
+    for path in folder.glob(pattern):
+        try:
+            if now - path.stat().st_mtime > age and not is_protected_job_artifact(path):
+                stale.append(path)
+        except FileNotFoundError:
+            continue
+    return stale
 
 
 def check_runtime(root: Path, now: float, fix: bool) -> Check:
@@ -197,7 +204,8 @@ def check_runtime(root: Path, now: float, fix: bool) -> Check:
         return Check("runtime", True, f"{root} clean")
     if fix:
         for p in stale_results + stale_jobs + cancelled + libs:
-            p.unlink(missing_ok=True)
+            if not is_protected_job_artifact(p):
+                p.unlink(missing_ok=True)
         return Check("runtime", True, f"removed {counts}")
     return Check("runtime", True, f"{counts} in {root} (harmless)", "vwmcp doctor --fix removes them")
 

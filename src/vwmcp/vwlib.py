@@ -241,6 +241,681 @@ def current_document():
     return _str(vs.GetFName())
 
 
+def _connectcad_sockets(device):
+    group = vs.GetCustomObjectProfileGroup(device)
+    if _is_nil(group):
+        return []
+    sockets = []
+    member = vs.FInGroup(group)
+    while not _is_nil(member):
+        if pio_name(member) == "Socket":
+            row = {"uuid": h_uuid(member)}
+            for field in ("name", "tag", "type", "signal", "connector"):
+                row[field] = _str(vs.GetRField(member, "Socket", field))
+            sockets.append(row)
+        member = vs.NextObj(member)
+    return sockets
+
+
+def get_connectcad_schematic():
+    document = current_document()
+    devices = []
+    for h in all_objects("(PON='Device')"):
+        row = {"uuid": h_uuid(h), "layer": _str(vs.GetLName(vs.GetLayer(h)))}
+        for field in ("name", "tag", "make", "model"):
+            row[field] = _str(vs.GetRField(h, "Device", field))
+        row["sockets"] = _connectcad_sockets(h)
+        devices.append(row)
+
+    circuits = []
+    for h in all_objects("(PON='Circuit')"):
+        row = {"uuid": h_uuid(h), "layer": _str(vs.GetLName(vs.GetLayer(h)))}
+        for field in ("Number", "Signal", "Cable"):
+            row[field.lower()] = _str(vs.GetRField(h, "Circuit", field))
+        for end, prefix in (("source", "Src"), ("destination", "Dst")):
+            row[end] = {
+                "device": _str(vs.GetRField(h, "Circuit", prefix + "_Dev_Name")),
+                "socket": _str(vs.GetRField(h, "Circuit", prefix + "_Skt_Name")),
+            }
+        circuits.append(row)
+
+    return {"document": document, "devices": devices, "circuits": circuits}
+
+
+_CONNECTCAD_WORKSHEET_HEADER = (
+    ("Cable", "", "", "", "", "Source", "", "", "", "", "", "", "",
+     "Destination", "", "", "", "", "", "", "", ""),
+    ("Number", "Cable", "Signal", "Circuits", "Est. Length", "Room", "Rack", "U",
+     "Slot", "Device Name", "Socket_Name", "Adapter", "Connector", "Room", "Rack",
+     "U", "Slot", "Device Name", "Socket_Name", "Adapter", "Connector", "Route"),
+    ("Number", "Cable", "Signal", "Circuits", "Est. Length", "Src_Room", "Src_Rack",
+     "Src_RackU", "Src_Slot", "Src_Dev_Name", "Src_Skt_Name", "Src_Adapter",
+     "Src_Skt_Conn", "Dst_Room", "Dst_Rack", "Dst_RackU", "Dst_Slot", "Dst_Dev_Name",
+     "Dst_Skt_Name", "Dst_Adapter", "Dst_Skt_Conn", "Route"),
+)
+
+
+class ConnectCADContextError(ValueError):
+    """The active runtime cannot establish the exact drawing context."""
+
+
+class ConnectCADDeltaError(ValueError):
+    """The circuit delta contradicts the reserved operation."""
+
+
+def _connectcad_context(target_document, layer_pin=None):
+    import sys
+    from pathlib import Path
+    from uuid import UUID
+
+    if sys.platform != "darwin" or tuple(vs.GetVersionEx()) != (31, 7, 0, 1, 879357):
+        raise ConnectCADContextError("ConnectCAD worksheet operations require the measured macOS build")
+    if vs.GetPref(6756) is not False:
+        raise ConnectCADContextError("ConnectCAD worksheet operations require top-level editing")
+
+    name = _str(vs.GetFName())
+    path = Path(_str(vs.GetFPathName()))
+    if not name or Path(name).name != name or not path.is_absolute():
+        raise ConnectCADContextError("Open the exact saved drawing")
+    if target_document.get("name", name) != name:
+        raise ConnectCADContextError("The active drawing name differs from the pinned name")
+    if path.is_dir():
+        path = path / name
+    if path.name != name or not path.is_file():
+        raise ConnectCADContextError("Open the exact saved drawing")
+    path = str(path.resolve(strict=True))
+    if path != target_document["path"]:
+        raise ConnectCADContextError("The active saved drawing path differs from the pinned path")
+
+    layer = vs.ActLayer()
+    if _is_nil(layer) or vs.GetObjectVariableInt(layer, 154) != 1:
+        raise ConnectCADContextError("An active design layer is required")
+    layer_name = _str(vs.GetLName(layer))
+    if not layer_name or (layer_pin is not None and layer_name != layer_pin[0]):
+        raise ConnectCADContextError("The active design layer differs from the pinned layer")
+    try:
+        raw_uuid = h_uuid(layer)
+        layer_uuid = UUID(raw_uuid)
+        if not layer_uuid.int:
+            raise ValueError("nil UUID")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ConnectCADContextError("The active design layer UUID is unreadable") from exc
+    layer_uuid = str(layer_uuid)
+    if layer_pin is not None:
+        if not layer_pin[1]:
+            raise ConnectCADContextError("The stage lacks a pinned design layer UUID")
+        if layer_uuid != layer_pin[1]:
+            raise ConnectCADContextError("The active design layer UUID differs from the pinned layer UUID")
+    if str(vs.GetObjectByUuid(raw_uuid)) != str(layer):
+        raise ConnectCADContextError("The active design layer UUID does not identify the active layer")
+    return {"document": {"name": name, "path": path}, "layer": layer_name, "layer_uuid": layer_uuid}
+
+
+def _connectcad_census():
+    layer = vs.FLayer()
+    while not _is_nil(layer):
+        referenced, _ = vs.IsLayerReferenced(layer)
+        if referenced is not False:
+            raise ConnectCADContextError("Cannot establish a complete circuit census with a referenced layer")
+        layer = vs.NextLayer(layer)
+
+    circuits = {}
+    for h in all_objects("((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"):
+        if vs.GetTypeN(h) == 122:
+            raise ConnectCADContextError("Cannot establish a complete circuit census with a viewport")
+        if pio_name(h) != "Circuit":
+            continue
+        uuid = h_uuid(h)
+        if (not uuid or uuid in circuits
+                or str(vs.GetObjectByUuid(uuid)) != str(h)):
+            raise ConnectCADContextError("Cannot establish an exact circuit UUID")
+        layer = _str(vs.GetLName(vs.GetLayer(h)))
+        rec = vs.GetParametricRecord(h)
+        fields = {}
+        for index in range(1, vs.NumFields(rec) + 1):
+            field = vs.GetFldName(rec, index)
+            if not field or field in fields:
+                raise ConnectCADContextError("Cannot establish an exact Circuit record")
+            value = vs.GetRField(h, "Circuit", field)
+            if not isinstance(value, str):
+                raise ConnectCADContextError("Cannot read the full Circuit record")
+            fields[field] = value
+        if not layer or not fields:
+            raise ConnectCADContextError("Cannot establish the Circuit record or layer")
+        circuits[uuid] = {"layer": layer, "fields": fields}
+    return circuits
+
+
+def _connectcad_lookup_key(name):
+    return name.strip().casefold()
+
+
+def _connectcad_signal(stage):
+    value = stage.get("signal", "???")
+    if not isinstance(value, str) or value not in ("???", "HDMI"):
+        raise ValueError("Unsupported ConnectCAD stage signal; expected ??? or HDMI")
+    return value
+
+
+def _connectcad_pair(pair, signal="???"):
+    signal = _connectcad_signal({"signal": signal})
+    devices = []
+    for h in all_objects("((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"):
+        if vs.GetTypeN(h) != 86:
+            continue
+        plugin = pio_name(h)
+        if plugin in ("Circuit", "Socket"):
+            continue
+        if plugin != "Device":
+            raise ConnectCADContextError("Unclassified plug-in object in ConnectCAD endpoint lookup: %s"
+                                         % (plugin or "<unnamed>"))
+        name = vs.GetRField(h, "Device", "name")
+        device_type = vs.GetRField(h, "Device", "type")
+        if (not isinstance(name, str) or device_type not in ("Generic", "VideoDA")
+                or "<ext>" in _connectcad_lookup_key(name)):
+            raise ConnectCADContextError("Unclassified Device in ConnectCAD endpoint lookup: %s" % name)
+        devices.append((h, name, _connectcad_sockets(h)))
+
+    active = str(vs.ActLayer())
+    selected = {}
+    for end, direction in (("source", "OUT"), ("destination", "IN")):
+        device_uuid = pair[end]["device_uuid"]
+        socket_uuid = pair[end]["socket_uuid"]
+        owners = [(h, name, socket, sockets) for h, name, sockets in devices
+                  for socket in sockets if socket["uuid"] == socket_uuid]
+        if not socket_uuid or len(owners) != 1:
+            raise ValueError("Expected one Device profile owner for the %s endpoint" % end)
+        h, name, socket, sockets = owners[0]
+        if (not device_uuid or h_uuid(h) != device_uuid
+                or str(vs.GetObjectByUuid(device_uuid)) != str(h)
+                or str(vs.GetLayer(h)) != active or str(vs.GetParent(h)) != active):
+            raise ValueError("The %s endpoint is no longer on the active design layer" % end)
+
+        key = _connectcad_lookup_key(name)
+        socket_key = _connectcad_lookup_key(socket["name"])
+        same_device_names = sum(_connectcad_lookup_key(other) == key for _, other, _ in devices)
+        same_socket_names = sum(_connectcad_lookup_key(other["name"]) == socket_key for other in sockets)
+        if not key or not socket_key or same_device_names != 1 or same_socket_names != 1:
+            raise ValueError("The %s endpoint name is ambiguous or unsupported" % end)
+        if socket["type"] != direction or socket["signal"] != signal:
+            raise ValueError("The %s endpoint must be %s with signal %s" % (end, direction, signal))
+        selected[end] = {"device_uuid": device_uuid, "socket_uuid": socket_uuid,
+                         "device": name, "socket": socket["name"]}
+    return selected
+
+
+def _connectcad_require_unused(stage, census):
+    selected = {(_connectcad_lookup_key(stage[end]["device"]), _connectcad_lookup_key(stage[end]["socket"]))
+                for end in ("source", "destination")}
+    number = stage.get("circuit_number")
+    for circuit in census.values():
+        fields = circuit["fields"]
+        if number and _connectcad_lookup_key(fields["Number"]) == _connectcad_lookup_key(number):
+            raise ValueError("The reserved circuit number is already in use")
+        for prefix in ("Src", "Dst"):
+            endpoint = (_connectcad_lookup_key(fields[prefix + "_Dev_Name"]),
+                        _connectcad_lookup_key(fields[prefix + "_Skt_Name"]))
+            if endpoint in selected:
+                raise ValueError("A selected endpoint already appears in a Circuit record")
+
+
+def _connectcad_require_checked_writers(names):
+    import sys
+
+    if type(vs).__name__ != "CheckedVS" or sys.modules.get("vs") is not vs:
+        raise ValueError("Worksheet writes require the checked Vectorworks bridge")
+    tables = vs._vw_tables
+    if not tables.get("safety") or not tables.get("types") or vs._vw_dialogs is not False:
+        raise ValueError("Worksheet writes require both checked bridge tables with dialogs disabled")
+    for name in names:
+        writer = getattr(vs, name, None)
+        if not callable(writer) or getattr(writer, "_vwmcp_checked", False) is not True:
+            raise ValueError("The worksheet writer %s is not checked" % name)
+
+
+def _connectcad_published_intent(operation, document, stage, receipt_path):
+    import json
+    import re
+    from pathlib import Path
+    from uuid import UUID
+
+    problem = "The worksheet execution intent does not match the published operation"
+    try:
+        stage_id, operation_id = stage["stage_id"], stage["operation_id"]
+        for identifier in (stage_id, operation_id):
+            token = UUID(identifier)
+            if token.version != 4 or token.hex != identifier:
+                raise ValueError(problem)
+        path = Path(receipt_path)
+        if (not path.is_absolute() or path.resolve(strict=True) != path
+                or path.name != operation_id + ".intent.json"
+                or path.parent.name != stage_id or path.parent.parent.name != "connectcad-stages"):
+            raise ValueError(problem)
+        intent = json.loads(path.read_text(encoding="utf-8"))
+        job_id = intent["job_id"]
+        if not re.fullmatch(r"[0-9]{20}-[0-9]+-[0-9]{6,}", job_id):
+            raise ValueError(problem)
+        identity = {"version": 1, "stage_id": stage_id, "operation_id": operation_id,
+                    "verb": operation, "job_id": job_id, "document": document}
+        stages_dir = path.parent.parent
+        marker = stages_dir / "protected_jobs" / job_id
+        running = stages_dir.parent / "jobs" / (job_id + ".running")
+        if (intent != dict(identity, revision=stage["revision"] + 1)
+                or json.loads(marker.read_text(encoding="utf-8")) != identity
+                or json.loads(running.read_text(encoding="utf-8"))["id"] != job_id
+                or running.with_suffix(".cancelled").exists()
+                or (stages_dir.parent / "results" / (job_id + ".json")).exists()):
+            raise ValueError(problem)
+        return intent
+    except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(problem) from exc
+
+
+def _connectcad_receipt_path(intent_path, kind):
+    from pathlib import Path
+
+    return Path(intent_path).with_suffix("").with_suffix("." + kind + ".json")
+
+
+def _connectcad_write_receipt(path, payload):
+    import json
+    import os
+    import tempfile
+
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _connectcad_owned_handle(stage, uuid):
+    names = (stage["temporary_worksheet_name"], stage["worksheet_name"])
+    h = vs.GetObjectByUuid(uuid)
+    resolutions = [vs.GetObject(name) for name in names]
+    if _is_nil(h) and all(_is_nil(found) for found in resolutions):
+        return None
+    if _is_nil(h) or vs.GetTypeN(h) != 18 or h_uuid(h) != uuid:
+        raise ValueError("The owned worksheet UUID, name or type cannot be reconciled")
+    name = vs.GetName(h)
+    if (name not in names or str(resolutions[names.index(name)]) != str(h)
+            or not _is_nil(resolutions[1 - names.index(name)])):
+        raise ValueError("The owned worksheet names cannot be reconciled")
+    return h
+
+
+def _connectcad_remove_sheet(stage, uuid, mutate):
+    h = _connectcad_owned_handle(stage, uuid)
+    if h is not None:
+        mutate("DelObject", h)
+        if _connectcad_owned_handle(stage, uuid) is not None:
+            raise ValueError("The owned worksheet still exists after deletion")
+
+
+def _connectcad_stage_sheet(context, stage, intent_path, identity, mutate):
+    temporary = stage["temporary_worksheet_name"]
+    final = stage["worksheet_name"]
+    result = dict(context, stage_id=stage["stage_id"], circuit_number=stage["circuit_number"])
+    if "signal" in stage:
+        result["signal"] = stage["signal"]
+    owned = None
+    write_started = False
+
+    def will_create():
+        nonlocal write_started
+        write_started = True
+
+    try:
+        census = _connectcad_census()
+        pair = _connectcad_pair(stage["pair"], _connectcad_signal(stage))
+        if any(pair[end] != stage[end] for end in pair):
+            raise ValueError("A staged endpoint identity or name changed")
+        result.update(pair)
+        _connectcad_require_unused(stage, census)
+        cells = _connectcad_worksheet_cells(stage)
+        if (not temporary or not final or _connectcad_lookup_key(temporary) == _connectcad_lookup_key(final)
+                or any(not _is_nil(vs.GetObject(name)) for name in (temporary, final))):
+            raise ValueError("A reserved worksheet name is unavailable")
+
+        try:
+            h = mutate("CreateWS", temporary, 4, 22, before_call=will_create)
+        except Exception as exc:
+            if (type(exc).__module__ == type(vs).__module__
+                    and type(exc).__name__ in ("VSArgumentError", "VSUnsafeError")):
+                write_started = False
+            raise
+        if _is_nil(h) or vs.GetTypeN(h) != 18 or vs.GetName(h) != temporary:
+            raise ValueError("Vectorworks did not return the exact temporary worksheet")
+        uuid = h_uuid(h)
+        if not uuid or str(_connectcad_owned_handle(stage, uuid)) != str(h):
+            raise ValueError("Cannot establish an exact temporary worksheet UUID")
+        _connectcad_write_receipt(_connectcad_receipt_path(intent_path, "owned"), dict(
+            identity, worksheet_uuid=uuid, worksheet_name=temporary, worksheet_final_name=final,
+        ))
+        owned = uuid
+        result.update(worksheet_uuid=uuid, worksheet_name=temporary)
+        for row, row_values in enumerate(cells, 1):
+            for col, value in enumerate(row_values, 1):
+                if value:
+                    mutate("SetWSCellFormula", h, row, col, row, col, value)
+        exact = dict(stage, worksheet_uuid=uuid)
+        _connectcad_check_worksheet(dict(exact, worksheet_name=temporary))
+        if not _is_nil(vs.GetObject(final)):
+            raise ValueError("The reserved final worksheet name is now in use")
+        mutate("SetName", h, final)
+        result["worksheet_name"] = final
+        _connectcad_check_worksheet(exact)
+        if not _is_nil(vs.GetObject(temporary)):
+            raise ValueError("The temporary worksheet name remains in use")
+        if census != _connectcad_census():
+            raise ValueError("The Circuit census changed while staging the worksheet")
+        result.update(status="ready", worksheet_cells=[list(row) for row in cells],
+                      staging_census=census)
+    except Exception as exc:
+        result.update(status="unresolved" if write_started else "not_staged", error=str(exc))
+        if owned:
+            try:
+                _connectcad_remove_sheet(stage, owned, mutate)
+            except Exception as cleanup_error:
+                result["cleanup_error"] = str(cleanup_error)
+            else:
+                result["status"] = "cleaned"
+    return result
+
+
+def _connectcad_confirm_owned_receipt(context, stage, intent_path):
+    import json
+    from pathlib import Path
+    from uuid import UUID
+
+    operation = stage["ownership_operation_id"]
+    token = UUID(operation)
+    if token.version != 4 or token.hex != operation:
+        raise ValueError("Invalid worksheet ownership operation")
+    directory = Path(intent_path).parent
+    owner_path = directory / (operation + ".owned.json")
+    if (not directory.is_absolute() or directory.parent.name != "connectcad-stages"
+            or directory.name != stage["stage_id"] or owner_path.resolve(strict=True) != owner_path):
+        raise ValueError("The worksheet ownership receipt path does not match the stage")
+    uuid = stage["worksheet_uuid"]
+    receipt = json.loads(owner_path.read_text(encoding="utf-8"))
+    expected = {
+        "version": 1, "stage_id": stage["stage_id"], "operation_id": operation,
+        "verb": "stage", "job_id": stage["ownership_job_id"], "document": context["document"],
+        "worksheet_uuid": uuid, "worksheet_name": stage["temporary_worksheet_name"],
+        "worksheet_final_name": stage["worksheet_name"],
+    }
+    if not uuid or any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError("The worksheet ownership receipt does not match the stage")
+    return uuid
+
+
+def _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate):
+    uuid = stage["worksheet_uuid"]
+    result = dict(context, stage_id=stage["stage_id"], worksheet_uuid=uuid,
+                  worksheet_name=stage["worksheet_name"])
+    if "signal" in stage:
+        result["signal"] = stage["signal"]
+    try:
+        _connectcad_confirm_owned_receipt(context, stage, intent_path)
+        with reserve():
+            owned = _connectcad_owned_handle(stage, uuid)
+        if owned is not None:
+            mutate("DelObject", owned)
+            with reserve():
+                if _connectcad_owned_handle(stage, uuid) is not None:
+                    raise ValueError("The owned worksheet still exists after deletion")
+    except Exception as exc:
+        return dict(result, status="unresolved", error=str(exc))
+    return dict(result, status="cleaned")
+
+
+def _connectcad_compare_reservation(db, identity, stage, check_payload=True):
+    import json
+
+    operation = identity["verb"]
+    current = db.execute(
+        "SELECT file_key, phase, revision, payload FROM stages WHERE stage_id=?",
+        (identity["stage_id"],),
+    ).fetchone()
+    phase = "staging" if operation == "stage" else "cleaning"
+    if current is None or current[:3] != (identity["document"]["path"], phase, identity["revision"]):
+        raise ValueError("The worksheet operation generation changed")
+    payload = json.loads(current[3])
+    if any(payload.get(key) != identity[key] for key in ("operation_id", "job_id", "verb", "document")):
+        raise ValueError("The worksheet operation generation changed")
+    if ((_connectcad_signal(payload) != _connectcad_signal(stage))
+            or ("signal" in payload) != ("signal" in stage)):
+        raise ValueError("The worksheet request differs from the durable reservation at signal")
+    if not check_payload:
+        return
+    keys = ("layer", "layer_uuid", "temporary_worksheet_name", "worksheet_name")
+    if operation == "stage":
+        keys += ("pair", "source", "destination", "circuit_number")
+    else:
+        keys += ("worksheet_uuid", "ownership_job_id", "ownership_operation_id")
+    if any(payload.get(key) != stage[key] for key in keys):
+        raise ValueError("The worksheet request differs from the durable reservation")
+
+
+def _connectcad_claim_execution(path):
+    import os
+
+    try:
+        marker = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise ValueError("The worksheet operation already started executing") from exc
+    try:
+        os.fsync(marker)
+    finally:
+        os.close(marker)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _connectcad_sheet_mutation(operation, target, stage, intent_path):
+    from contextlib import closing, contextmanager
+    from pathlib import Path
+
+    identity = _connectcad_published_intent(operation, target, stage, intent_path)
+    terminal = _connectcad_receipt_path(intent_path, "terminal")
+    if terminal.exists() or _connectcad_receipt_path(intent_path, "owned").exists():
+        raise ValueError("The worksheet operation already has a receipt")
+    _connectcad_claim_execution(_connectcad_receipt_path(intent_path, "executing"))
+    database = Path(intent_path).parent.parent / "stages.sqlite3"
+
+    @contextmanager
+    def reserve(check_payload=True):
+        # Keep the generation stable through the drawing observation or write.
+        with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            _connectcad_compare_reservation(db, identity, stage, check_payload)
+            if _connectcad_published_intent(operation, target, stage, intent_path) != identity:
+                raise ValueError("The worksheet execution intent changed during the operation")
+            yield
+
+    def mutate(name, *args, before_call=None):
+        with reserve():
+            if before_call is not None:
+                before_call()
+            return getattr(vs, name)(*args)
+
+    try:
+        import sqlite3
+
+        with reserve(check_payload=False):
+            pass
+        context = _connectcad_context(target, (stage.get("layer"), stage.get("layer_uuid")))
+        names = ("CreateWS", "SetWSCellFormula", "SetName", "DelObject") if operation == "stage" else ("DelObject",)
+        _connectcad_require_checked_writers(names)
+    except Exception as exc:
+        result = {"status": "not_staged" if operation == "stage" else "unresolved",
+                  "stage_id": stage["stage_id"], "document": target, "error": str(exc)}
+    else:
+        result = (_connectcad_stage_sheet(context, stage, intent_path, identity, mutate)
+                  if operation == "stage" else _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate))
+
+    _connectcad_write_receipt(terminal, dict(identity, outcome=result))
+    return result
+
+
+def connectcad_circuit_job(operation, target_document, stage, receipt_path=None):
+    """Run a document-pinned ConnectCAD worksheet operation inside Vectorworks."""
+    if operation in ("stage", "cleanup"):
+        return _connectcad_sheet_mutation(operation, target_document, stage, receipt_path)
+    _connectcad_signal(stage)
+    pin = None if operation == "identify" else (stage.get("layer"), stage.get("layer_uuid"))
+    context = _connectcad_context(target_document, pin)
+    if operation == "identify":
+        return context
+    if operation == "inspect_sheet":
+        if receipt_path is not None:
+            uuid = _connectcad_confirm_owned_receipt(context, stage, receipt_path)
+            owned = _connectcad_owned_handle(stage, uuid)
+            return dict(context, worksheet_state="absent" if owned is None else "owned",
+                        worksheet_name=None if owned is None else vs.GetName(owned), worksheet_uuid=uuid)
+        _connectcad_check_worksheet(stage)
+        return dict(context, worksheet_name=stage["worksheet_name"],
+                    worksheet_uuid=stage["worksheet_uuid"])
+    if operation not in ("inspect_pair", "authorize", "verify"):
+        raise ValueError("This ConnectCAD worksheet operation is unavailable")
+
+    census = _connectcad_census()
+    circuit_uuid = None
+    if operation == "verify":
+        circuit_uuid = _connectcad_verify_delta(stage, stage["authorization_census"], census)
+    try:
+        pair = _connectcad_pair(stage["pair"], _connectcad_signal(stage))
+        if operation != "inspect_pair" and any(pair[end] != stage[end] for end in pair):
+            raise ValueError("A staged endpoint identity or name changed")
+    except ConnectCADContextError:
+        raise
+    except ValueError as exc:
+        if circuit_uuid is not None:
+            raise ConnectCADDeltaError(str(exc)) from exc
+        raise
+    result = dict(context, **pair)
+    if operation == "inspect_pair":
+        _connectcad_require_unused(dict(stage, **pair), census)
+        return result
+    if operation == "authorize":
+        baseline = stage.get("authorization_census", stage["staging_census"])
+        if census != baseline:
+            raise ValueError("The Circuit census changed before authorization")
+        _connectcad_check_worksheet(stage)
+        _connectcad_require_unused(stage, census)
+        return dict(result, authorization_census=census,
+                    worksheet_name=stage["worksheet_name"], worksheet_uuid=stage["worksheet_uuid"])
+    if circuit_uuid is None:
+        _connectcad_check_worksheet(stage)
+        _connectcad_require_unused(stage, census)
+    return dict(result, circuit_uuid=circuit_uuid)
+
+
+def connectcad_workflow_read(operation, target_document, stage, receipt_path=None):
+    """Report a structured refusal to the server without masking bridge failures."""
+    try:
+        return connectcad_circuit_job(operation, target_document, stage, receipt_path)
+    except ConnectCADContextError as exc:
+        return {"read_failure": "context", "error": str(exc)}
+    except ConnectCADDeltaError as exc:
+        return {"read_failure": "delta", "error": str(exc)}
+    except ValueError as exc:
+        return {"read_failure": "drift", "error": str(exc)}
+
+
+def _connectcad_worksheet_cells(stage):
+    import re
+
+    placeholders = {
+        1: stage["circuit_number"],
+        10: stage["source"]["device"],
+        11: stage["source"]["socket"],
+        18: stage["destination"]["device"],
+        19: stage["destination"]["socket"],
+    }
+    row = [""] * 22
+    # Keep the admitted alphabet narrow until native lookup scope is measured.
+    # Full raw and displayed readback still checks every admitted value.
+    for column, value in placeholders.items():
+        if (not isinstance(value, str) or value.endswith(" ")
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,62}", value)):
+            raise ValueError("Unsupported ConnectCAD worksheet literal in column %d" % column)
+        row[column - 1] = value
+    row[2] = _connectcad_signal(stage)
+    row[3] = "1"
+    return _CONNECTCAD_WORKSHEET_HEADER + (tuple(row),)
+
+
+def _connectcad_check_worksheet(stage):
+    expected_name = stage["worksheet_name"]
+    expected_uuid = stage["worksheet_uuid"]
+    h = vs.GetObjectByUuid(expected_uuid)
+    if (_is_nil(h) or vs.GetTypeN(h) != 18 or vs.GetName(h) != expected_name
+            or h_uuid(h) != expected_uuid or str(vs.GetObject(expected_name)) != str(h)):
+        raise ValueError("Worksheet name, UUID or type changed")
+    if tuple(vs.GetWSRowColumnCount(h)) != (4, 22):
+        raise ValueError("Worksheet dimensions changed")
+    for row, cells in enumerate(_connectcad_worksheet_cells(stage), start=1):
+        if vs.IsWSDatabaseRow(h, row) is not False:
+            raise ValueError("Worksheet row %d is not an ordinary row" % row)
+        for column, expected in enumerate(cells, start=1):
+            stored = vs.GetWSCellFormula(h, row, column)
+            displayed = vs.GetWSCellString(h, row, column)
+            if (stored, displayed) != (expected, expected):
+                raise ValueError("Worksheet cell changed at row %d, column %d" % (row, column))
+    return h
+
+
+def _connectcad_verify_delta(stage, baseline, current):
+    if any(current.get(uuid) != row for uuid, row in baseline.items()):
+        raise ConnectCADDeltaError("An original circuit changed or is missing")
+    added = current.keys() - baseline.keys()
+    expected_uuid = stage.get("circuit_uuid")
+    if not added:
+        if expected_uuid:
+            raise ConnectCADDeltaError("The verified circuit is missing")
+        return None
+    if len(added) != 1:
+        raise ConnectCADDeltaError("Expected exactly one new circuit")
+    uuid, = added
+    if expected_uuid and uuid != expected_uuid:
+        raise ConnectCADDeltaError("The verified circuit is missing or was replaced")
+    candidate = current[uuid]
+    if candidate["layer"] != stage["layer"]:
+        raise ConnectCADDeltaError("The new circuit layer changed")
+    expected = {"Number": stage["circuit_number"], "Signal": _connectcad_signal(stage)}
+    # Live attached controls have empty internal ID strings and a count of one
+    # at each end. Shape-derived controls can carry the same endpoint names.
+    for end, prefix in (("source", "Src"), ("destination", "Dst")):
+        endpoint = stage[end]
+        expected.update({
+            prefix + "_Dev_Name": endpoint["device"],
+            prefix + "_Skt_Name": endpoint["socket"],
+            prefix + "_Skt_Circs": "1",
+            "__" + prefix + "_ID": "",
+        })
+    for field, value in expected.items():
+        if candidate["fields"].get(field) != value:
+            raise ConnectCADDeltaError("Circuit record disagrees with stage at %s" % field)
+    return uuid
+
+
 def revert(ops):
     """Undo journaled tool calls: restore fields, delete created objects,
     move objects back, remove created layers/classes/resources."""

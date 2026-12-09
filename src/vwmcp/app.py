@@ -33,15 +33,23 @@ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world
 
 INSTRUCTIONS = f"""\
 Tools for a live Vectorworks session (Spotlight-focused). This server talks
-to "{config.DEFAULT_APP}" only; every call runs inside that app's open
-document via the "MCP Run Job" menu command.
+to "{config.DEFAULT_APP}" only. Bridge jobs run inside the open document
+via the "MCP Run Job" menu command.
 
-- Start a session with vw_list_documents (or vw_ping, which lists them too):
-  several documents are often open and the user switches between them. Name
-  the target on every write with document=; the write is refused if another
-  document is active. Test writes belong on a throwaway document.
+- When no ConnectCAD picker is open, start with vw_list_documents (or
+  vw_ping, which lists documents too). The user may switch between them. Name
+  the target with document= on tools that accept it. ConnectCAD staging
+  uses the canonical document_path. Test writes belong on a throwaway document.
 - Vectorworks merges back-to-back MCP edits into one Cmd-Z step, so to undo
-  exactly one tool call use vw_revert_last (works for typed write tools).
+  one journaled edit use vw_revert_last. For a ConnectCAD worksheet use
+  vw_connectcad_circuit_stage with action="cleanup". Cleanup removes the
+  owned worksheet and leaves the circuit in the drawing.
+- For authorized ConnectCAD stages, open picker_script in Tools > Plug-ins >
+  Run Script. Keep exclusive control of Vectorworks and keep bridge jobs
+  idle until the picker closes. Check picker_receipt against the authorized
+  stage, including the layer and worksheet UUIDs, and confirm the exact
+  worksheet selection before OK. Report the observed outcome
+  with the retained attempt ID to action="verify" after the picker closes.
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-
   compatible. Use vw_vs_lookup to find vs.* functions and signatures.

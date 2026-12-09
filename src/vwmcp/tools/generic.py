@@ -764,16 +764,18 @@ def vw_insert_symbol(
 def vw_revert_last(
     document: Annotated[str | None, Field(description=DOC)] = None,
 ) -> dict:
-    """Undo exactly the most recent write this server made in the active document.
+    """Undo the most recent journaled write this server made in the active document.
 
     Changes the document (back to its previous state for that one call).
-    Every typed write tool records what it changed; this restores previous
-    field values, vertices, class attributes, deletes objects, layers and
-    classes that were created, or writes the inverse Lightwright patch. Call
+    Restores previous field values, vertices and class attributes, removes
+    objects, layers and classes that were created, or writes the inverse Lightwright patch. Call
     it repeatedly to step further back. Not possible: vw_delete_objects, and
     a vw_exec_python call that created nothing (it only changed existing
     objects); such an entry blocks stepping further back. Use this instead of
-    Cmd-Z, which merges consecutive scripted edits. Returns {reverted_tool,
+    Cmd-Z, which merges consecutive scripted edits. To remove an owned
+    ConnectCAD worksheet, call vw_connectcad_circuit_stage with
+    action="cleanup". That workflow uses its own stage receipts.
+    Returns {reverted_tool,
     ...what was restored or deleted, note?}."""
     app.require_document(document)
     journal = app.get_journal()

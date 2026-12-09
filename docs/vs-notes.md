@@ -926,3 +926,319 @@ reverted; both censuses ended at their baselines.
   fixture type name (as on the BL plot).
 - `ForEachObject` with criteria and a direct `FLayer/FInLayer/NextObj` walk
   both return the same 273 devices, including ones on invisible layers.
+
+## ConnectCAD schematic inventory (live 2026-12-08, VW 2026 Update 7)
+
+- A copy of the shipped Sample Worksheets drawing returned 19 devices,
+  145 profile sockets and 3 circuits through the typed tool and the checked
+  bridge. Socket UUIDs matched across two reads of the open copy. The first
+  read left the edited indicator clear and produced no Script Errors alert. A
+  separate blank drawing returned empty device and circuit lists. The smoke
+  launcher initially stopped on the sample window title's
+  ` - FINGERPRINTED FILE` suffix. After the launcher recognized the suffix,
+  the operator reran it and confirmed both drawings stayed unedited.
+- Literal `PON='Device'` and `PON='Circuit'` criteria find placed schematic
+  objects. Get a device's direct profile members with
+  `GetCustomObjectProfileGroup`, `FInGroup` and `NextObj`, keeping only PIOs
+  with parametric record name `Socket`.
+- The Circuit record provides source and destination device and socket names
+  through `Src_Dev_Name`, `Src_Skt_Name`, `Dst_Dev_Name` and `Dst_Skt_Name`.
+  All six recorded endpoint pairs appeared in the sample socket inventory.
+  Duplicate device names, trailing spaces and a blank circuit number were
+  preserved. The internal endpoint ID fields were blank in this sample.
+  The bridge's safety table blocks `CC_GetCircuitSource` and
+  `CC_GetCircuitDest`, so the inventory reads the records directly.
+
+## ConnectCAD placement and circuit attachment (live 2026-12-08, VW 2026 Update 7)
+
+- On a saved blank scratch drawing, `vw_import_resource` imported
+  `Basic Device` from the shipped `Defaults/ConnectCAD/Device/Devices.vwx`
+  plus its dependent label. The placed device census stayed empty until
+  `vw_insert_symbol` inserted it as a type-86 `Device` plug-in object.
+  Its profile contained zero sockets. The first journal revert deleted the
+  placed object and preserved the definition. The second removed the two
+  imported definitions. Importing into a drawing missing the source classes
+  displayed a class-visibility notice that paused the bridge job until OK
+  was clicked. `Basic Distributor` and `Basic Lighting Device` also placed as
+  native devices with zero profile sockets in this probe.
+- The native Distribution Amplifier tool created two devices, each with
+  `IN`, `OUT 1` and `OUT 2`. The native Connect tool attached
+  `VDA1 / OUT 1` to `VDA2 / IN`. Moving VDA2 down two inches through
+  Object Info rerouted the visible line to the new input position. The
+  inventory retained the circuit UUID and the same endpoints. Both internal
+  endpoint ID strings were empty on this attached circuit, and both socket
+  circuit-count fields read `1`. The saved native control is
+  `ConnectCAD Placement Probe.vwx` in the local probe evidence folder.
+- On a separate copy, `CC_CircuitFromShape` created a Circuit from a
+  polyline drawn between two unused sockets. Both internal endpoint IDs
+  returned `<not connected>`. Writing endpoint names, nudging the selected
+  circuit in both directions and resetting it left both IDs at that value
+  and left both socket circuit-count fields blank, even though the endpoint
+  names read back. A subsequent scripted MoveObjs call changed the candidate's
+  bounding box while the native circuit's box stayed put, so that scripted
+  move was inconclusive as an attachment test. Keep endpoint-name readback
+  and actual attachment as separate acceptance checks.
+- The native `Make Connections from List` command ran on the installed
+  2026 Update 7 build. I created a static four-row worksheet through the
+  bridge using the shipped Current Layer Circuit Report's first three header
+  rows and one literal data row. In row 4, columns 1, 3, 4, 10, 11, 18 and 19
+  held `MCP-002`, `???`, `1`, `VDA2`, `OUT 1`, `VDA1` and `IN`.
+  I chose the worksheet in Vectorworks' Select Worksheet dialog. The command
+  created one new attached arrow circuit alongside the native polyline
+  control. The new circuit had the expected direction, blank internal IDs
+  and both socket circuit counts set to `1`. Moving VDA2 up six inches in
+  Object Info moved the new circuit's source-side bound up six inches and left
+  its other bound fixed. Both endpoints and the new circuit's UUID stayed the
+  same. Opening a fresh copy of the saved worksheet control returned both
+  circuits. The worksheet circuit retained its UUID, endpoint names and both
+  socket counts. On this copy and on the preceding probe copy,
+  `vw_open_document` reported an invalid window index after opening. A
+  separate `vw_document_info` confirmed the expected absolute path before
+  any further bridge calls. The saved worksheet control is
+  `ConnectCAD Scripted Circuit Probe.vwx`.
+- Both drawings, raw results and probe scripts are under
+  `~/Library/Application Support/vwmcp-connectcad/placement.LcdJQ5/`.
+  [Scripting reference](https://www.vectorworks.co.jp/develop/ScriptReference/Pages/ConnectCAD.html)
+  [Native circuit tool](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Creating_circuits.htm)
+  [Worksheet command](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Creating_circuits_from_a_worksheet.htm)
+
+### Worksheet probe replay
+
+- The saved results contain a native polyline and a worksheet-created arrow
+  with a circuit count of `1` at each end. The shape-conversion result had
+  the requested endpoint names, blank counts, and `<not connected>` at both
+  ends. A replay that held the circuit number constant still rejected that
+  shape result. Changing each count and each internal ID field in isolation
+  also failed the attachment check. These were offline controls using the
+  saved responses. A fresh live negative should use the same circuit number
+  and otherwise pass the caller's verification.
+- The probe used a static 4-by-22 worksheet with the three header rows from
+  the shipped Current Layer Circuit Report and one literal data row. It
+  confirmed the circuit number and names through displayed cell readback.
+  Worksheet UUID lookup, rename, full literal round-trip, and creation in a
+  drawing without the original report still require live checks.
+- The published 2026 SDK ConnectCAD headers expose electrical connection
+  notifications and text links. Neither interface documents creation of a
+  schematic circuit between two existing sockets.
+  [ConnectCAD SDK support](https://github.com/VectorworksDeveloper/SDKExamples/blob/master/VectorworksSDK/SDK2026/SDKLib/Include/Interfaces/VectorWorks/Extension/IConnectCADSupport.h)
+  [ConnectCAD text link SDK support](https://github.com/VectorworksDeveloper/SDKExamples/blob/master/VectorworksSDK/SDK2026/SDKLib/Include/Interfaces/VectorWorks/Extension/IConnectCADTextLinkSupport.h)
+
+### Worksheet resource and cell controls (live on macOS 31.7.0 build 879357)
+
+- After relaunch, Quick Search listed MCP Run Job as absent from the active
+  workspace. The saved Design Suite (User Folder) workspace exposed it under
+  Tools. The automatic trigger from the agent shell still ended in a
+  confirmed unclaimed cancellation. Queuing a single path-guarded job and
+  invoking MCP Run Job in the app returned the job result on the same scratch
+  drawing.
+- `CreateWS` returned a type-18 resource. `SetName` preserved its UUID. After
+  Save, Close and Open, all 14 stored and displayed values matched the
+  previous readout. `DelObject` then made both the exact worksheet name and
+  UUID unresolvable. The job saw `CheckedVS`, both tables, and checked
+  wrappers for `CreateWS`, `SetWSCellFormula`, `SetName` and `DelObject`.
+- `VDA2`, `OUT 1`, `IN`, `A-B_1`, `Réseau`, boundary spaces, newline and
+  tab values, and test strings of 63 and 255 identical letters read back as
+  entered. `0012` stored and displayed `12`. `1E2` stored `100` and displayed
+  `1.000e+02`. `=1+1` stored the formula and displayed `2`. This checks cell
+  storage only. Native worksheet lookup still needs its own controls for
+  normalization, numeric text, and unusual characters.
+- A second scratch drawing had no Current Layer Circuit Report resource.
+  The tool rebuilt the following static 4-by-22 sheet there. Each row below
+  preserves empty cells with a separator. All 88 cells returned the entered
+  text as both the stored formula and displayed string. All four rows were
+  ordinary rows, and the full original Circuit record census matched before
+  staging and after reopening the saved scratch drawing.
+
+  ```text
+  Cable|||||Source||||||||Destination||||||||
+  Number|Cable|Signal|Circuits|Est. Length|Room|Rack|U|Slot|Device Name|Socket_Name|Adapter|Connector|Room|Rack|U|Slot|Device Name|Socket_Name|Adapter|Connector|Route
+  Number|Cable|Signal|Circuits|Est. Length|Src_Room|Src_Rack|Src_RackU|Src_Slot|Src_Dev_Name|Src_Skt_Name|Src_Adapter|Src_Skt_Conn|Dst_Room|Dst_Rack|Dst_RackU|Dst_Slot|Dst_Dev_Name|Dst_Skt_Name|Dst_Adapter|Dst_Skt_Conn|Route
+  MCP-003||???|1||||||VDA2|OUT 1|||||||VDA1|IN|||
+  ```
+
+- Select Worksheet listed the static resource. With the picker open,
+  Computer Use exposed the dialog and worksheet name. The underlying
+  window's full URL and active layer were unavailable. Two saved copies with
+  the same title and worksheet were simultaneously open. The modal Window
+  menu listed both titles and both worksheet labels without a full path or
+  stable document identifier. The in-app full-path guard rejected the
+  duplicate before resource lookup. Both picker checks ended with Cancel.
+- A follow-up moved each same-title copy into a separate native window
+  with Window > Undock Current Document. The front window exposed its
+  exact file URL before each picker opened. The in-app check confirmed
+  the active layer and rejected the other copy by full path. The two
+  pickers had identical accessibility trees. The Window menu showed
+  identical disabled entries, and the modal screenshot contained only
+  the picker. Both attempts ended with Cancel. The before and after
+  circuit censuses and worksheet identities matched, and the saved
+  fixture hashes were identical. The drawing's identity remained
+  unavailable during the picker.
+- The ordinary design layer returned object variable 154 as `1`.
+  `GetPref(6756)` returned false there and true during native Edit Group,
+  while `ActLayer()` kept reporting the underlying design layer. An
+  invisible design-layer duplicate (visibility `-1`) and a grouped duplicate
+  remained visible to `(PON='Circuit')`, `(ALL)`, and the expanded
+  `((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)` census. Their direct parents
+  had types `31` and `11` respectively. The expanded scan captured all
+  three Circuit records in the test. The initial guard refuses referenced
+  layers and viewport objects pending coverage controls in those contexts.
+  [Criteria and selectors](https://www.vectorworks.co.jp/develop/ScriptReference/Appendix/appendix.html)
+  [Referenced-layer API](https://www.vectorworks.co.jp/develop/ScriptReference/Pages/Layers.html#IsLayerReferenced)
+- A viewport-annotation circuit was absent from `(PON='Circuit')` and
+  present in the expanded circuit scan and annotation group. Its layer
+  was unavailable to the expanded census. The guarded job refused to
+  establish a complete census for that drawing.
+  [Viewport annotation API](https://www.vectorworks.co.jp/develop/ScriptReference/Pages/ObjectsGroups.html)
+- Both the saved native polyline and worksheet arrow passed the live
+  attachment predicate. A fresh shape-derived circuit used the arrow's
+  same number, signal, layer and endpoint names. All original Circuit
+  records were unchanged. The shape's internal endpoint IDs were blank
+  after reset. Both socket circuit counts stayed blank, so the predicate
+  refused it. Native Undo removed that shape-derived circuit and restored
+  the exact pre-shape census. This verifies Undo for the shape control.
+  Worksheet-command Undo and a destination move through Object Info
+  remain unverified.
+- Two tracked scratch runs created a temporary worksheet, verified the
+  full readback, renamed it and persisted matching owned and terminal
+  receipts. Guarded cleanup removed the sheet by its exact identities.
+  The later run also checked the current SQLite reservation under a
+  transaction during each writer call and used a one-time execution
+  claim. The bundled Python reported SQLite `3.34.0`.
+
+### Native Run Script handoff (live on macOS 31.7.0 build 879357)
+
+- A checked job renamed the static worksheet in one of two byte-identical
+  scratch drawings. Both copies retained the same worksheet UUID. The
+  actual Select Worksheet dropdown showed only the fresh name on the
+  intended drawing and only the old name on the same-title control.
+  The same fresh name also appeared after activating a different layer
+  in its own drawing. The dropdown distinguished the files. Layer
+  identity required an in-app check.
+- A small Python file run through Tools > Plug-ins > Run Script checked
+  the saved path, active layer, edit context, worksheet identity, all
+  worksheet cells, and the original Circuit records. It called
+  `DoMenuTextByName("Make Connections from List", 0)` from that same
+  Vectorworks script context. The script refused the wrong layer and the
+  same-title wrong file before opening the picker. On the correct layer
+  of a drawing with two design layers, it recorded the checked context,
+  opened the expected picker, and returned after dismissal. The circuit
+  census contained exactly one added circuit, `MCP-003`, attached at
+  both ends on `Design Layer-1`. Every original record matched.
+  [Running scripts](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/Scripts/Running_scripts.htm)
+  [DoMenuTextByName](https://github.com/Vectorworks/developer-scripting/blob/main/Function%20Reference/Functions/DoMenuTextByName.md)
+- The successful import changed the worksheet from 4 by 22 to 4 by 23
+  and inserted a leftmost `Check` column. The data row said
+  `* circuit not on drawing` even though the new circuit was present and
+  attached. The staged matrix establishes readiness before import. The
+  complete circuit census establishes the result after import.
+- In a separate scratch copy, native Undo immediately after a direct
+  worksheet import restored the full original Circuit census and all
+  88 stored and displayed worksheet cells. The worksheet kept its UUID
+  and the name it held immediately before import. An Undo attempted
+  after bridge reads did not remove the circuit on the earlier control.
+  The immediate Undo control ran without an intervening job or edit.
+- A single read through the automatic macOS trigger from the agent
+  session, with the exact scratch file open and no picker, timed out
+  unclaimed. Its AppleScript process remained pending and returned no
+  diagnostic before termination. The in-app Tools > MCP Run Job
+  command continued to claim guarded reads.
+
+### Public ConnectCAD workflow (live on macOS 31.7.0 build 879357)
+
+- The stdio MCP tool staged one worksheet on a saved scratch drawing.
+  Repeating the same stage after the client lost its first reply returned
+  the existing stage. A separate MCP session authorized the native script.
+  Its invocation receipt was readable while the picker was open and
+  matched the saved drawing, active layer, and exact worksheet.
+- Selecting that worksheet created one attached circuit from
+  `VDA2 / OUT 1` to `VDA1 / IN`. The verify tool checked that every original
+  circuit record matched the authorization census. A separate MCP server
+  replayed verification and returned the same circuit UUID.
+- The cleanup tool removed the exact worksheet. Saving, closing, and
+  reopening the drawing preserved the original circuit and the added
+  circuit with its verified UUID. The worksheet UUID and resource name
+  were both absent. This run used `VWMCP_TRIGGER=manual` and the in-app
+  Tools > MCP Run Job command.
+- An independent scratch control admitted the ordinary VDA pair, then
+  refused a native `Device-External` created by Vectorworks. A hidden
+  second design layer held a Device whose recorded name was set to
+  `VDA2`, `vda2`, and ` VDA2 ` in separate checks. The expanded scan
+  found it and the guard refused all three. A grouped Device with a
+  `vda2` name also blocked staging. These controls did not invoke the
+  native picker. The circuit census still contained the original circuit.
+- On another disposable drawing, the original design layer's UUID survived
+  a rename and resolved back to the same layer handle. A replacement layer
+  resolved under the original display name with a different UUID. The public
+  cleanup action refused that layer, then removed the owned worksheet after
+  the original layer was restored. The original circuit remained in place.
+- A fresh stage and cleanup succeeded through the menu bridge with
+  operation-specific preparation receipts enabled. Both receipts named
+  their exact drawing and bridge job. The server retired both queue
+  protection markers after settlement. A repeat run with the preparation
+  job ID pinned in SQLite confirmed the same results and matched each
+  preparation revision to its subsequent bound revision.
+
+### ConnectCAD fork pilot on Vectorworks 2026 Update 7
+
+- The packaged stdio server read a disposable copy of a real AV drawing.
+  It returned 39 devices, 345 sockets, and 99 circuits. Ten viewports caused
+  the current write census to refuse the drawing. All 99 circuit records
+  had blank internal endpoint IDs. Exactly 195 of 198 endpoint references
+  resolved to one literal Device and Socket pair. Ten IO sockets each
+  appeared on both an incoming and an outgoing circuit with uniquely
+  resolved endpoints. These counts came from read jobs.
+- In a separate control drawing, both previously unused sockets and the
+  literal worksheet row carried `HDMI`. The native command added one
+  attached HDMI circuit and preserved the full original circuit record.
+  The new record had one circuit at each socket and both internal endpoint
+  IDs blank. Saving and reopening returned the same circuit UUID, both
+  endpoint names, and the same signal.
+  [Creating circuits from a worksheet](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Creating_circuits_from_a_worksheet.htm)
+- In a copy of the shipped sample, Object Info **Save as Symbol** created a
+  reusable Device resource. In a fresh drawing, `vw_list_library` found
+  the exact symbol. `vw_import_resource` and `vw_insert_symbol` placed a
+  native Device with the original make and model. All four socket names,
+  directions, signal values, and connectors matched the library device.
+  [Placing a device symbol](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Placing_a_basic_device_or_device_symbol.htm)
+- The packaged `vw_trace_connectcad_signal` followed two recorded circuits
+  in the real drawing copy. An independent packaged inventory read selected
+  the control by matching the incoming destination and outgoing source to
+  the same uniquely resolved IO socket. The trace returned those circuits
+  at hops one and two, stopped at the receiving Device's separate routing
+  boundary, and reported `truncated=false`. The result describes recorded
+  connectivity and does not establish routing inside that Device.
+- The latest extracted MCPB exposed 65 tools over actual stdio. The following
+  public workflow controls ran on macOS Vectorworks 2026 Update 7
+  (`31, 7, 0, 1, 879357`) with the manual **MCP Run Job** trigger. The bundle
+  has not yet been installed in Claude Desktop.
+- The explicit `signal="HDMI"` control used two library Generic Devices with
+  14 sockets and one original, natively attached `LINE` circuit. Public stage
+  and authorize calls produced the exact worksheet selected in the native
+  picker. While the picker was open, its invocation identity explicitly
+  matched `HDMI`. Verification returned one added HDMI circuit UUID; an
+  independent server replay returned the same UUID. Cleanup removed only
+  the exact owned worksheet. After Save, Close and Open, the full Circuit
+  census was 2 against the original 1, the original record was identical,
+  the new UUID was stable, and both worksheet name and UUID were absent.
+- A separate default-signal control omitted the public `signal` argument on
+  an unused VDA socket pair. Stage, authorize, verify, independent replay
+  and cleanup all returned `???`. Save, Close and Open again preserved the
+  full census increase from 1 to 2, the identical original record, and the
+  added circuit UUID. Both owned worksheet identities were absent.
+- The latest package repeat read the disposable real AV drawing copy:
+  39 Devices, 345 sockets and 99 circuits. It traced two legs through the
+  same uniquely resolved IO socket with `truncated=false`. Public staging
+  on the active design layer refused the viewport census before creating
+  a stage. All four original source hashes were unchanged, and the real
+  drawing copy remained byte-identical to its source.
+- A separate presentation copy had oversized Circuit labels with a 1-inch
+  schematic grid against imported 4 mm socket spacing. Native font-size
+  changes alone did not fix them. Layer scale 1:1 with Scale Text off,
+  native Arrow-to-Polyline changes on both Circuits, ConnectCAD Settings
+  grid X/Y at 4 mm, and **Tools > Utilities > Reset All Plug-Ins** corrected
+  the display; four native objects were fitted. Save, Close and Open
+  preserved that copy's full post-adjustment records, both attached HDMI
+  and LINE circuits, and the HDMI UUID; the owned worksheet was absent.
+  The original verified demo and real drawing copy were unchanged. This
+  presentation check is separate from the original-record preservation
+  controls above. [Grid and scale guidance](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Getting_started_with_ConnectCAD.htm)

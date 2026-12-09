@@ -29,3 +29,4 @@ testpaths = ["tests"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "vw-plugin/vwmcp/vwmcp_bridge.py" = "vwmcp/_plugin/vwmcp_bridge.py"
+"skills/vectorworks-connectcad/SKILL.md" = "vwmcp/skills/vectorworks-connectcad/SKILL.md"

@@ -9,7 +9,7 @@ import argparse
 
 from vwmcp import config, install
 from vwmcp.app import mcp
-from vwmcp.tools import drawing, generic, spotlight  # noqa: F401  (registers tools)
+from vwmcp.tools import connectcad, drawing, generic, spotlight  # noqa: F401  (registers tools)
 
 for _name in config.tools_off():
     mcp.remove_tool(_name)

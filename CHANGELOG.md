@@ -5,6 +5,12 @@ Dates are the day the batch was verified inside Vectorworks.
 
 ## Unreleased
 
+ConnectCAD
+
+- `vw_get_connectcad_schematic` reads devices, sockets and circuits in the open
+  document. Circuit endpoints are reported by their recorded device and socket
+  names. Hide the tool with `VWMCP_TOOLS_OFF=connectcad`.
+
 Windows: MCP Listen
 
 - New menu command **MCP Listen** (`vwmcp_bridge.listen()`). It opens a modal

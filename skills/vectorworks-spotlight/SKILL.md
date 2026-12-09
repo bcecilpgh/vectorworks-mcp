@@ -5,11 +5,15 @@ description: Working in a live Vectorworks Spotlight drawing through the vectorw
 
 # Vectorworks Spotlight through vectorworks-mcp
 
-Every `vw_*` call runs inside the Vectorworks document that is in front. The
-user often has several documents open and switches between them while you
-work, so the first rule is: know which document you are in, and say so.
+Drawing jobs run inside the active Vectorworks document. The user often has
+several documents open and switches between them while you work. Identify
+the active drawing before acting.
 
 ## Session start (every time)
+
+Keep bridge jobs idle while a native ConnectCAD worksheet picker is open.
+If a picker may still be active, check Vectorworks through the controlling
+UI before starting the steps below.
 
 1. `vw_list_documents`. Tell the user which document is active. If it is not
    the one they mean, `vw_switch_document` (saved documents only) and check again.
@@ -21,11 +25,17 @@ work, so the first rule is: know which document you are in, and say so.
 
 ## Safety rules
 
-- **Pass `document=` on every write.** The tool refuses if another document
-  is active. No exceptions, even for a single object.
-- **Undo is `vw_revert_last`**, one tool call at a time, repeatable.
+- **Pin the drawing on every write.** Pass `document=` to tools that accept
+  it. ConnectCAD staging uses the saved absolute `document_path`. Stage
+  actions use the drawing and layer already pinned to the stage.
+- **Undo a journaled edit with `vw_revert_last`**, one tool call at a time.
   Vectorworks merges back-to-back scripted edits into one Cmd-Z step, so never
   promise Cmd-Z granularity. `vw_delete_objects` cannot be reverted: ask first.
+- **Recover ConnectCAD changes through their own workflow.** Use
+  `vw_connectcad_circuit_stage(action="cleanup")` to remove the owned
+  worksheet. Cleanup preserves the created circuit. Use Vectorworks
+  controls to change or remove the circuit after identifying it by the
+  verified UUID. Here `vw_revert_last` would reach an earlier journaled edit.
 - **Alerts and menus block everything.** A Script Errors alert, a plug-in's
   Object Preferences dialog or an open right-click menu stalls jobs; after
   15 s the request is cancelled (it never runs later) and you are told.
@@ -190,4 +200,4 @@ All but delete are revertible.
 | Write refused: "WrongDocument" | The user switched documents between your calls; `vw_switch_document` back, or ask |
 | `vw_ping` fails or warns | `vw_doctor` (and `vw_doctor(fix=True)` to reinstall the bridge); then restart Vectorworks and ping again |
 | Write refused: "active document is ..." | `vw_switch_document` or ask the user; never write to the wrong file |
-| Object landed in the wrong place | `vw_revert_last` immediately, then re-read before trying again |
+| A journaled edit landed in the wrong place | `vw_revert_last`, then re-read before trying again |

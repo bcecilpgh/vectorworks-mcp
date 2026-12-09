@@ -75,6 +75,54 @@ def test_result_file_is_consumed(root, fake_vs):
     assert list((root / "results").glob("*.json")) == []
 
 
+def test_tracked_job_protects_preparation_before_publishing(root, fake_vs):
+    bridge = make_bridge(root, FakeExecutor(root, fake_vs))
+    calls = []
+
+    def before_prepare(job_id):
+        assert not (bridge.jobs / f"{job_id}.tmp").exists()
+        assert not (bridge.jobs / f"{job_id}.json").exists()
+        calls.append(job_id)
+
+    def before_publish(job_id):
+        assert job_id == calls[0]
+        assert json.loads((bridge.jobs / f"{job_id}.tmp").read_text())["id"] == job_id
+        assert not (bridge.jobs / f"{job_id}.json").exists()
+        calls.append(job_id)
+
+    result = bridge.run("23", before_prepare=before_prepare,
+                        before_publish=before_publish, retain_result=True)
+    job_id = result["id"]
+    assert result["value"] == 23
+    assert calls == [job_id, job_id]
+    assert json.loads((bridge.results / f"{job_id}.json").read_text()) == result
+
+
+def test_raising_publication_hook_never_exposes_queued_job(root):
+    fired = []
+    bridge = make_bridge(root, lambda: fired.append(True))
+
+    def refuse(job_id):
+        raise RuntimeError("stage reservation changed")
+
+    with pytest.raises(RuntimeError, match="reservation changed"):
+        bridge.run("23", before_publish=refuse, retain_result=True)
+    assert len(list(bridge.jobs.glob("*.tmp"))) == 1
+    assert list(bridge.jobs.glob("*.json")) == []
+    assert not fired
+
+
+def test_tracked_document_refusal_retains_never_ran_evidence(root, fake_vs):
+    bridge = make_bridge(root, FakeExecutor(root, fake_vs))
+    ids = []
+    with pytest.raises(WrongDocument):
+        bridge.run("23", document={"name": "Another.vwx"},
+                   before_prepare=ids.append, retain_result=True)
+    job_id, = ids
+    result = json.loads((bridge.results / f"{job_id}.json").read_text())
+    assert result["id"] == job_id and result["never_ran"] is True
+
+
 def test_job_carries_ttl_so_stale_jobs_never_run(root, fake_vs):
     seen = {}
 
