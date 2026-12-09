@@ -181,11 +181,14 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
 def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
     operation = stage["operation_id"]
     intent = store.evidence_path(stage["stage_id"], operation, "intent")
+    payload = _drawing_payload(stage)
+    # Pinning the prepared job advances SQLite once before the bridge binds the execution intent.
+    payload["revision"] += 1
     error = None
     try:
         calls.call_result(
             bridge, "connectcad_circuit_job", document={"name": stage["document"]["name"]},
-            operation=stage["verb"], target_document=stage["document"], stage=_drawing_payload(stage),
+            operation=stage["verb"], target_document=stage["document"], stage=payload,
             receipt_path=str(intent), retain_result=True, **store.publication_hooks(stage),
         )
     except (BridgeError, calls.VWError, StageError, OSError) as exc:
@@ -390,7 +393,7 @@ def _cleanup(bridge: Bridge, store: StageStore, stage: dict) -> dict:
         cleaning = store.transition(stage["stage_id"], generation(stage), {
             "phase": "cleaning", "verb": "cleanup", "operation_id": operation,
             "job_id": None, "previous_phase": stage["phase"],
-            "preparation_receipt_version": PREPARATION_RECEIPT_VERSION,
+            "preparation_receipt_version": PREPARATION_RECEIPT_VERSION, "prepared_job_id": None,
         })
         return _mutate(bridge, store, cleaning)
 

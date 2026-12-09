@@ -1174,4 +1174,6 @@ reverted; both censuses ended at their baselines.
 - A fresh stage and cleanup succeeded through the menu bridge with
   operation-specific preparation receipts enabled. Both receipts named
   their exact drawing and bridge job. The server retired both queue
-  protection markers after settlement.
+  protection markers after settlement. A repeat run with the preparation
+  job ID pinned in SQLite confirmed the same results and matched each
+  preparation revision to its subsequent bound revision.

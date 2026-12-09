@@ -1,6 +1,8 @@
+import json
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -103,6 +105,69 @@ def test_stage_rejects_relative_path_before_bridge_or_reservation(rig):
         workflow.stage_circuit(rig.bridge, rig.store, "Schematic.vwx", rig.pair)
     assert rig.calls == []
     assert not rig.store.root.exists()
+
+
+@pytest.mark.parametrize("damage", ["deleted", "substituted"])
+def test_damaged_preparation_receipt_cannot_release_the_drawing(rig, monkeypatch, damage):
+    run = calls.call_result
+    job_id = "00000000000000000999-1-000000"
+    prepared_job = rig.bridge.jobs / f"{job_id}.tmp"
+
+    def interrupt_before_binding(bridge, name, **job):
+        if name != "connectcad_circuit_job":
+            return run(bridge, name, **job)
+        job["before_prepare"](job_id)
+        prepared_job.parent.mkdir(exist_ok=True)
+        write_evidence(prepared_job, {"id": job_id})
+        info = job["stage"]
+        receipt = rig.store.evidence_path(info["stage_id"], info["operation_id"], "prepared")
+        if damage == "deleted":
+            receipt.unlink()
+        else:
+            wrong_job = "00000000000000000998-1-000000"
+            write_evidence(receipt, {**json.loads(receipt.read_text()), "job_id": wrong_job})
+        job["before_publish"](job_id)
+        pytest.fail("Binding accepted a damaged preparation receipt")
+
+    monkeypatch.setattr(calls, "call_result", interrupt_before_binding)
+    result = rig.stage()
+    assert result["status"] == "unresolved"
+    blocked = rig.store.get(result["stage_id"])
+    assert blocked["job_id"] is None
+    assert blocked["prepared_job_id"] == job_id
+    assert rig.store.active(rig.target["path"]) == blocked
+    assert prepared_job.is_file()
+    assert protected_job_marker(rig.store.root, job_id).is_file()
+    assert rig.action(blocked["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.store.active(rig.target["path"]) == blocked
+
+
+def test_queued_revision_matches_bound_intent_for_staging_and_cleanup(rig, monkeypatch):
+    run = calls.call_result
+    publications = []
+
+    def inspect_revision(bridge, name, **job):
+        result = run(bridge, name, **job)
+        if name != "connectcad_circuit_job":
+            return result
+        info = job["stage"]
+        bound = rig.store.get(info["stage_id"])
+        intent = json.loads(Path(job["receipt_path"]).read_text())
+        prepared = rig.store.evidence_path(info["stage_id"], info["operation_id"], "prepared")
+        preparation = json.loads(prepared.read_text())
+        assert info["revision"] == preparation["revision"]
+        assert info["revision"] + 1 == intent["revision"] == bound["revision"]
+        assert preparation["job_id"] == intent["job_id"] == bound["prepared_job_id"] == bound["job_id"]
+        publications.append((job["operation"], bound["job_id"], prepared))
+        return result
+
+    monkeypatch.setattr(calls, "call_result", inspect_revision)
+    staged = rig.stage()
+    assert staged["status"] == "ready"
+    assert rig.action(staged["stage_id"], "cleanup")["status"] == "cleaned"
+    assert [verb for verb, _, _ in publications] == ["stage", "cleanup"]
+    assert publications[0][1] != publications[1][1]
+    assert all(receipt.is_file() for _, _, receipt in publications)
 
 
 def test_stage_rejects_same_named_layer_change_between_admission_reads(rig):

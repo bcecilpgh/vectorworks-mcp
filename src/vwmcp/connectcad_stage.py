@@ -37,7 +37,7 @@ class StageEvidenceConflict(StageConflict):
 
 _GENERATION = ("revision", "phase", "attempt_id", "operation_id")
 _BRIDGE_JOB_ID = re.compile(r"\d{20}-\d+-\d{6,}\Z")
-PREPARATION_RECEIPT_VERSION = 1
+PREPARATION_RECEIPT_VERSION = 2
 _PHASES = frozenset({"staging", "ready", "authorizing", "authorized", "verified",
                      "invalid", "cleaning", "cleaned", "not_staged", "unresolved"})
 _SCHEMA = (
@@ -133,6 +133,16 @@ def _read_evidence(path: Path) -> dict | None:
     return value
 
 
+def _artifact_exists(*paths: Path) -> bool:
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 @contextmanager
 def _exclusive_lock(path: Path, *, wait: bool):
     # The ConnectCAD write path is macOS-only; Windows can still import the server.
@@ -226,7 +236,7 @@ class StageStore:
         _storage_id(intent["operation_id"])
         payload = {**intent, "document": document, "pair": pair,
                    "attempt_id": None, "job_id": None, "picker_outcome": None,
-                   "preparation_receipt_version": PREPARATION_RECEIPT_VERSION}
+                   "preparation_receipt_version": PREPARATION_RECEIPT_VERSION, "prepared_job_id": None}
         with self._connection(write=True) as db:
             existing = self._decode(self._active(db, document["path"]))
             if existing is not None:
@@ -261,7 +271,7 @@ class StageStore:
             return updated
 
     def evidence_path(self, stage_id: str, operation_id: str, kind: str) -> Path:
-        if kind not in ("prepared", "intent", "owned", "terminal"):
+        if kind not in ("prepared", "intent", "executing", "owned", "terminal"):
             raise StageError("Unknown worksheet stage evidence kind")
         return self.directory / _storage_id(stage_id) / f"{_storage_id(operation_id)}.{kind}.json"
 
@@ -270,23 +280,18 @@ class StageStore:
         _private_directory(self.directory / _storage_id(stage_id), self.root)
         _private_directory(self.directory / "protected_jobs", self.root)
 
-    def _prepared_job(self, stage: dict) -> str | None:
-        version = stage.get("preparation_receipt_version", 0)
-        if type(version) is not int or version not in (0, PREPARATION_RECEIPT_VERSION):
-            raise StageEvidenceConflict("Unknown worksheet preparation receipt version")
-        path = self.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
-        receipt = _read_evidence(path)
-        if receipt is None:
-            return None
-        job_id = receipt.get("job_id")
-        if (not isinstance(job_id, str) or not _BRIDGE_JOB_ID.fullmatch(job_id)
-                or receipt != {**evidence_identity({**stage, "job_id": job_id}), "revision": stage["revision"]}):
-            raise StageEvidenceConflict("The worksheet preparation receipt does not match the operation")
-        return job_id
+    @staticmethod
+    def _prepared_job_id(stage: dict) -> str | None:
+        if "prepared_job_id" in stage:
+            job_id = stage["prepared_job_id"]
+            if job_id is None or (isinstance(job_id, str) and _BRIDGE_JOB_ID.fullmatch(job_id)):
+                return job_id
+        raise StageEvidenceConflict("The worksheet operation has no valid preparation job identity")
 
     def publication_hooks(self, stage: dict) -> dict:
         """Protect the queue files before preparation and bind before publishing."""
         self.prepare_evidence(stage["stage_id"])
+        path = self.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
 
         def before_prepare(job_id: str) -> None:
             if not _BRIDGE_JOB_ID.fullmatch(job_id):
@@ -294,11 +299,13 @@ class StageStore:
             current = self.get(stage["stage_id"])
             if current is None or generation(current) != generation(stage) or current["job_id"] is not None:
                 raise StageConflict("The worksheet operation changed before preparation")
-            if self._prepared_job(current) is not None:
+            if current.get("preparation_receipt_version") != PREPARATION_RECEIPT_VERSION:
+                raise StageEvidenceConflict("The worksheet operation requires its original preparation protocol")
+            if self._prepared_job_id(current) is not None or _artifact_exists(path):
                 raise StageConflict("A worksheet bridge job was already prepared")
-            identity = evidence_identity({**current, "job_id": job_id})
-            path = self.evidence_path(current["stage_id"], current["operation_id"], "prepared")
-            write_evidence(path, {**identity, "revision": current["revision"]})
+            prepared = self.transition(current["stage_id"], generation(current), {"prepared_job_id": job_id})
+            identity = evidence_identity({**prepared, "job_id": job_id})
+            write_evidence(path, {**identity, "revision": prepared["revision"]})
             # Make the stage receipt directory durable before publishing the shared marker.
             sync_directory(self.directory)
             write_evidence(protected_job_marker(self.root, job_id), identity)
@@ -306,16 +313,31 @@ class StageStore:
         def before_publish(job_id: str) -> None:
             if not _BRIDGE_JOB_ID.fullmatch(job_id):
                 raise StageError("Invalid tracked bridge job ID")
-            marker = _read_evidence(protected_job_marker(self.root, job_id))
-            if marker != evidence_identity({**stage, "job_id": job_id}):
-                raise StageConflict("The worksheet job is missing its exact protection marker")
-            prepared_job = self._prepared_job(stage)
-            if ((prepared_job is not None or stage.get("preparation_receipt_version") == PREPARATION_RECEIPT_VERSION)
-                    and prepared_job != job_id):
+            current = self.get(stage["stage_id"])
+            if current is None or current["job_id"] is not None:
+                raise StageConflict("The worksheet operation changed before binding")
+            expected = generation(stage)
+            version = current.get("preparation_receipt_version", 0)
+            if version == PREPARATION_RECEIPT_VERSION:
+                if generation(current) == expected:
+                    raise StageEvidenceConflict("The worksheet job is missing its exact preparation receipt")
+                expected["revision"] += 1
+            elif type(version) is not int or version != 0:
+                raise StageEvidenceConflict("The worksheet operation requires its original preparation protocol")
+            if generation(current) != expected:
+                raise StageConflict("The worksheet operation changed before binding")
+            identity = evidence_identity({**stage, "job_id": job_id})
+            if version == PREPARATION_RECEIPT_VERSION and (
+                self._prepared_job_id(current) != job_id
+                or _read_evidence(path) != {**identity, "revision": current["revision"]}
+            ):
                 raise StageEvidenceConflict("The worksheet job is missing its exact preparation receipt")
-            bound = self.transition(stage["stage_id"], generation(stage), {"job_id": job_id})
-            path = self.evidence_path(bound["stage_id"], bound["operation_id"], "intent")
-            write_evidence(path, {**evidence_identity(bound), "revision": bound["revision"]})
+            marker = _read_evidence(protected_job_marker(self.root, job_id))
+            if marker != identity:
+                raise StageConflict("The worksheet job is missing its exact protection marker")
+            bound = self.transition(stage["stage_id"], expected, {"job_id": job_id})
+            intent_path = self.evidence_path(bound["stage_id"], bound["operation_id"], "intent")
+            write_evidence(intent_path, {**evidence_identity(bound), "revision": bound["revision"]})
 
         return {"before_prepare": before_prepare, "before_publish": before_publish}
 
@@ -375,22 +397,39 @@ class StageStore:
             return None
         return self.transition(current["stage_id"], generation(current), {
             "phase": phase, "operation_id": None, "verb": None, "last_mutation": "never_ran",
+            "prepared_job_id": None,
         })
 
     def _retire_preparation_markers(self, stage: dict) -> bool:
         directory = self.directory / "protected_jobs"
         try:
-            prepared_job = self._prepared_job(stage)
-            if prepared_job is not None:
-                markers = [protected_job_marker(self.root, prepared_job)]
-            elif stage.get("preparation_receipt_version") == PREPARATION_RECEIPT_VERSION:
-                return True
-            else:
+            version = stage.get("preparation_receipt_version", 0)
+            prepared_job = None
+            artifacts = ()
+            if version == PREPARATION_RECEIPT_VERSION:
+                prepared_job = self._prepared_job_id(stage)
+                path = self.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
+                artifacts = tuple(self.evidence_path(stage["stage_id"], stage["operation_id"], kind)
+                                  for kind in ("intent", "executing", "owned", "terminal"))
+                receipt = _read_evidence(path)
+                if prepared_job is None:
+                    return receipt is None and not _artifact_exists(path, *artifacts)
+                marker = protected_job_marker(self.root, prepared_job)
+                if receipt is None:
+                    temporary = self.root / "jobs" / f"{prepared_job}.tmp"
+                    return not self._job_left_preparation(prepared_job, path, marker, temporary, *artifacts)
+                expected = evidence_identity({**stage, "job_id": prepared_job})
+                if receipt != {**expected, "revision": stage["revision"]}:
+                    raise StageEvidenceConflict("The worksheet preparation receipt does not match the reserved job")
+                markers = [marker]
+            elif type(version) is int and version == 0:
                 # Historical unbound operations only had the shared protection marker.
                 try:
                     markers = list(directory.iterdir())
                 except FileNotFoundError:
                     return True
+            else:
+                raise StageEvidenceConflict("The worksheet operation requires its original preparation protocol")
             exact_markers = []
             for marker in markers:
                 job_id = marker.name
@@ -402,7 +441,7 @@ class StageStore:
                     continue
                 if actual is not None and actual != expected:
                     raise StageEvidenceConflict("The worksheet preparation marker does not match its receipt")
-                if self._job_left_preparation(job_id):
+                if self._job_left_preparation(job_id, *artifacts):
                     log.warning("Found publication evidence for unbound worksheet job %s", job_id)
                     return False
                 if actual is not None:
@@ -416,17 +455,11 @@ class StageStore:
             return False
         return True
 
-    def _job_left_preparation(self, job_id: str) -> bool:
+    def _job_left_preparation(self, job_id: str, *extra_artifacts: Path) -> bool:
         jobs, results = self.root / "jobs", self.root / "results"
         artifacts = (jobs / f"{job_id}.json", jobs / f"{job_id}.running", jobs / f"{job_id}.cancelled",
                      results / f"{job_id}.json", results / f"{job_id}.json.tmp")
-        for artifact in artifacts:
-            try:
-                artifact.lstat()
-            except FileNotFoundError:
-                continue
-            return True
-        return False
+        return _artifact_exists(*artifacts, *extra_artifacts)
 
     def withdraw_abandoned(self, bridge: Bridge, stage: dict) -> JobEvidence:
         """Withdraw an exact unclaimed job only after the publisher releases its lock."""
@@ -459,7 +492,7 @@ class StageStore:
             raise StageConflict("The worksheet operation has no proven terminal outcome")
         settled = self.transition(stage["stage_id"], generation(stage), {
             **patch, "operation_id": None, "job_id": None, "verb": None,
-            "last_mutation": evidence.state,
+            "last_mutation": evidence.state, "prepared_job_id": None,
         })
         marker = protected_job_marker(self.root, stage["job_id"])
         try:

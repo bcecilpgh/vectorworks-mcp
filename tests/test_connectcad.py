@@ -470,11 +470,12 @@ def published_stage(tmp_path, saved_document, worksheet_stage, live_pair):
     job_id = "00000000000000000012-33-000001"
     (tmp_path / "jobs").mkdir()
     hooks["before_prepare"](job_id)
+    prepared = store.get(identifiers["stage_id"])
     hooks["before_publish"](job_id)
     intent = store.evidence_path(identifiers["stage_id"], identifiers["operation_id"], "intent")
     running = tmp_path / "jobs" / (job_id + ".running")
     running.write_text(json.dumps({"id": job_id}))
-    payload = dict(identifiers, revision=reservation["revision"])
+    payload = dict(identifiers, revision=prepared["revision"])
     return store, target, payload, intent
 
 
@@ -645,17 +646,19 @@ def test_connectcad_cleanup_deletes_only_exact_owned_worksheet(staged_writes, ch
     operation = uuid4().hex
     cleaning = store.transition(payload["stage_id"], connectcad_stage.generation(bound), {
         "phase": "cleaning", "verb": "cleanup", "operation_id": operation, "job_id": None,
+        "prepared_job_id": None,
         "worksheet_uuid": ready["worksheet_uuid"], "ownership_operation_id": payload["operation_id"],
         "ownership_job_id": bound["job_id"],
     })
     hooks = store.publication_hooks(cleaning)
     job_id = "00000000000000000012-33-000002"
     hooks["before_prepare"](job_id)
+    prepared_cleanup = store.get(payload["stage_id"])
     hooks["before_publish"](job_id)
     running = store.root / "jobs" / (job_id + ".running")
     running.write_text(json.dumps({"id": job_id}))
     cleaning_intent = store.evidence_path(payload["stage_id"], operation, "intent")
-    cleanup = dict(payload, operation_id=operation, revision=cleaning["revision"],
+    cleanup = dict(payload, operation_id=operation, revision=prepared_cleanup["revision"],
                    worksheet_uuid=ready["worksheet_uuid"],
                    ownership_operation_id=payload["operation_id"], ownership_job_id=bound["job_id"])
     if change == "replacement":

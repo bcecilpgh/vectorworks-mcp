@@ -35,6 +35,7 @@ def legacy_stage(tmp_path, document):
         row = db.execute("SELECT payload FROM stages WHERE stage_id=?", (stage["stage_id"],)).fetchone()
         payload = json.loads(row["payload"])
         payload.pop("preparation_receipt_version")
+        payload.pop("prepared_job_id")
         db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(payload), stage["stage_id"]))
     return store, store.get(stage["stage_id"])
 
@@ -284,7 +285,7 @@ def test_abandoned_unbound_stage_releases_slot_and_revokes_old_callback(tmp_path
         assert store.withdraw_abandoned(bridge, stage).state == "pending"
         assert own_marker.is_file()
 
-    assert store.withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert store.withdraw_abandoned(bridge, store.get(stage["stage_id"])).state == "never_ran"
     assert stages.StageStore(root).get(stage["stage_id"])["phase"] == "not_staged"
     assert stages.StageStore(root).reserve_stage(document, pair(2), intent())["created"]
     with pytest.raises(stages.StageConflict):
@@ -320,11 +321,12 @@ def test_corrupt_foreign_marker_does_not_block_unbound_recovery(tmp_path, docume
 
     reopened = stages.StageStore(root)
     bridge = Bridge(root, trigger=lambda: None)
-    assert reopened.withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert reopened.withdraw_abandoned(bridge, reopened.get(stage["stage_id"])).state == "never_ran"
     assert reopened.active(document["path"]) is None
     assert not protected_job_marker(root, job_id).exists()
-    assert reopened.withdraw_abandoned(bridge, foreign).state == "unresolved"
-    assert reopened.active(foreign_document["path"]) == foreign
+    prepared_foreign = reopened.get(foreign["stage_id"])
+    assert reopened.withdraw_abandoned(bridge, prepared_foreign).state == "unresolved"
+    assert reopened.active(foreign_document["path"]) == prepared_foreign
     assert marker.read_text() == "{"
 
 
@@ -375,6 +377,7 @@ def test_unbound_marker_io_failure_keeps_reservation_until_retry(tmp_path, docum
 
     with store.operation_lock(stage["operation_id"]):
         store.publication_hooks(stage)["before_prepare"](job_id)
+        stage = store.get(stage["stage_id"])
         with monkeypatch.context() as failing:
             failing.setattr(Path, method, fail)
             assert store.revoke_unbound(stage) is None
@@ -402,14 +405,15 @@ def test_legacy_unbound_preparation_marker_is_recoverable(legacy_stage, document
 
 
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
-def test_scoped_preparation_receipt_is_durable_before_marker_publication(tmp_path, document, monkeypatch):
+@pytest.mark.parametrize("stop_before", ["receipt", "marker"])
+def test_preparation_crash_can_recover_before_any_queue_artifact(tmp_path, document, monkeypatch, stop_before):
     root = tmp_path / "bridge"
     store = stages.StageStore(root)
     stage = store.reserve_stage(document, pair(), intent())["stage"]
     job_id = "00000000000000000001-1-000000"
     marker = protected_job_marker(root, job_id)
     prepared = store.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
-    expected = {**stages.evidence_identity({**stage, "job_id": job_id}), "revision": stage["revision"]}
+    expected = {**stages.evidence_identity({**stage, "job_id": job_id}), "revision": stage["revision"] + 1}
     synced = []
     sync_directory = stages.sync_directory
     write_evidence = stages.write_evidence
@@ -419,6 +423,12 @@ def test_scoped_preparation_receipt_is_durable_before_marker_publication(tmp_pat
         synced.append(path)
 
     def interrupt(path, value):
+        pinned = stages.StageStore(root).get(stage["stage_id"])
+        assert pinned["prepared_job_id"] == job_id
+        assert pinned["revision"] == expected["revision"]
+        if path == prepared and stop_before == "receipt":
+            assert not marker.exists()
+            raise SystemExit("Simulated stop before scoped preparation receipt")
         if path == marker:
             assert json.loads(prepared.read_text()) == expected
             assert prepared.parent in synced and store.directory in synced
@@ -433,7 +443,9 @@ def test_scoped_preparation_receipt_is_durable_before_marker_publication(tmp_pat
             hooks["before_prepare"](job_id)
 
     assert not marker.exists()
-    assert store.withdraw_abandoned(Bridge(root, trigger=lambda: None), stage).state == "never_ran"
+    assert prepared.exists() is (stop_before == "marker")
+    snapshot = store.get(stage["stage_id"])
+    assert store.withdraw_abandoned(Bridge(root, trigger=lambda: None), snapshot).state == "never_ran"
     assert store.active(document["path"]) is None
 
 
@@ -453,6 +465,7 @@ def test_indexed_operation_keeps_reservation_when_job_left_preparation(tmp_path,
             marker.unlink()
         result.write_text(json.dumps({"id": job_id}))
 
+    stage = store.get(stage["stage_id"])
     assert store.withdraw_abandoned(Bridge(root, trigger=lambda: None), stage).state == "unresolved"
     assert store.active(document["path"]) == stage
     assert marker.exists() is marker_present
@@ -485,6 +498,7 @@ def test_unbound_marker_retirement_precedes_cas_and_crash_leaves_stage_recoverab
 
     with store.operation_lock(stage["operation_id"]):
         store.publication_hooks(stage)["before_prepare"](job_id)
+        stage = store.get(stage["stage_id"])
         prepared.write_text(json.dumps({"id": job_id}))
         with monkeypatch.context() as failing:
             failing.setattr(stages, "sync_directory", track_sync)
@@ -506,6 +520,7 @@ def test_stale_unbound_revoke_never_touches_recoverable_preparation_marker(tmp_p
     job_id = "00000000000000000001-1-000000"
     with store.operation_lock(stage["operation_id"]):
         store.publication_hooks(stage)["before_prepare"](job_id)
+        stage = store.get(stage["stage_id"])
         replacement = store.transition(stage["stage_id"], stages.generation(stage), {})
         with pytest.raises(stages.StageConflict):
             store.revoke_unbound(stage)
