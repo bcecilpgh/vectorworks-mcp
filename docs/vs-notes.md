@@ -1063,6 +1063,16 @@ reverted; both censuses ended at their baselines.
   menu listed both titles and both worksheet labels without a full path or
   stable document identifier. The in-app full-path guard rejected the
   duplicate before resource lookup. Both picker checks ended with Cancel.
+- A follow-up moved each same-title copy into a separate native window
+  with Window > Undock Current Document. The front window exposed its
+  exact file URL before each picker opened. The in-app check confirmed
+  the active layer and rejected the other copy by full path. The two
+  pickers had identical accessibility trees. The Window menu showed
+  identical disabled entries, and the modal screenshot contained only
+  the picker. Both attempts ended with Cancel. The before and after
+  circuit censuses and worksheet identities matched, and the saved
+  fixture hashes were identical. The drawing's identity remained
+  unavailable during the picker.
 - The ordinary design layer returned object variable 154 as `1`.
   `GetPref(6756)` returned false there and true during native Edit Group,
   while `ActLayer()` kept reporting the underlying design layer. An
