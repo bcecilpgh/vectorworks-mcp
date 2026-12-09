@@ -38,10 +38,13 @@ before changing anything that touches Vectorworks.
   layers/classes, move/delete, view; live-tested the same day (vs-notes
   "Drawing tools").
 - `src/vwmcp/tools/connectcad.py`: schematic inventory (devices, profile
-  sockets, circuits with recorded endpoints), circuit staging, and stage
-  actions. Tool group `connectcad`. Circuit writes target macOS Vectorworks
-  2026 Update 7. The coordinator uses `connectcad_stage.py` for private stage
-  state and protected job receipts under `VWMCP_HOME`.
+  sockets, circuits with recorded endpoints), bounded read-only tracing via
+  `connectcad_trace.py`, and the one-circuit worksheet lifecycle (stage,
+  authorize, verify, cleanup). Tool group `connectcad`. Circuit writes support
+  `???` by default or explicit `HDMI` on macOS Vectorworks 2026 Update 7.
+  Both sockets must exactly match the requested signal. The coordinator uses
+  `connectcad_stage.py` for private stage state and protected job receipts
+  under `VWMCP_HOME`.
 - `src/vwmcp/library.py`: finds library `.vwx` files on disk (app + user folders).
 - `src/vwmcp/mvr.py` (+ `vwlib.mvr_data`): `vw_mvr_check`, MVR export pre-flight;
   pure checks over device rows (2026-11-20, offline). `hookup.py`: `vw_import_hookup`,
@@ -73,8 +76,11 @@ before changing anything that touches Vectorworks.
   + `NOTICE`: the tables the bridge checks against (see hard rules).
   `docs/superpowers/plans/2026-11-20-safety-batch.md` is the plan; its "Live
   check" list is what the next safe session runs.
-- `skills/vectorworks-spotlight/SKILL.md`: recipes for Claude (tested: every `vw_*`
-  it names must exist). `scripts/build-mcpb.py` + `mcpb_main.py`: Claude Desktop
+- `skills/vectorworks-spotlight/SKILL.md` and `skills/vectorworks-connectcad/SKILL.md`:
+  recipes for Claude (tested: every `vw_*` they name must exist). The ConnectCAD
+  skill covers inventory, tracing, socket-bearing library Device placement,
+  and the circuit lifecycle; it ships in both the wheel and MCPB.
+  `scripts/build-mcpb.py` + `mcpb_main.py`: Claude Desktop
   extension bundle (MCPB 0.4, `uv` runtime, tool list generated); `vw_doctor` is the
   in-Claude setup check that also installs the bridge (`fix=True`).
 - `docs/superpowers/plans/2026-11-20-roadmap-five-items.md`: the plan behind the
@@ -336,8 +342,10 @@ Distribution:
 - [ ] PyPI release (`vwmcp`; check the name is free), then MCP registry
       (`server.json` + `mcp-name` comment in README are ready).
 - [x] CI (2026-11-19): `.github/workflows/tests.yml`, pytest + lint + build on macOS and Linux.
-- [~] ConnectCAD: read schematic devices, sockets and circuits. Signal tracing,
-      device placement and circuit creation remain on the roadmap.
+- [~] ConnectCAD: schematic inventory, bounded recorded-signal tracing through
+      the exact same IO socket, socket-bearing library Device placement, and
+      one-circuit worksheet creation with `???` or explicit `HDMI` are implemented.
+      Broader circuit creation scope and device-internal routing remain future work.
 - [ ] Stretch from the original brief: Vision/MVR export, GDTF fixture mapping.
 
 ## Landscape (checked 2026-11-20)
