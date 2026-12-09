@@ -42,6 +42,29 @@ RETRIGGER_AFTER = 2.0
 ALIVE_EVERY = 2.0
 
 
+def protected_job_marker(root: Path, job_id: str) -> Path:
+    return root / "connectcad-stages" / "protected_jobs" / job_id
+
+
+def is_protected_job_artifact(path: Path) -> bool:
+    """Keep the exact queue and result evidence until its stage settles."""
+    if path.parent.name == "results" and path.name.endswith((".json", ".json.tmp")):
+        job_id = path.name.removesuffix(".tmp").removesuffix(".json")
+    elif path.parent.name == "jobs" and path.suffix in (".json", ".tmp", ".cancelled"):
+        job_id = path.stem
+    else:
+        return False
+    return protected_job_marker(path.parent.parent, job_id).is_file()
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class BridgeError(RuntimeError):
     """The bridge could not deliver a job or its result."""
 
@@ -144,7 +167,7 @@ class Bridge:
                                 (self.jobs, "*.cancelled"), (self.jobs, "*.tmp")):
             for p in folder.glob(pattern) if folder.is_dir() else ():
                 with contextlib.suppress(OSError):
-                    if now - p.stat().st_mtime > STALE_AFTER:
+                    if now - p.stat().st_mtime > STALE_AFTER and not is_protected_job_artifact(p):
                         p.unlink()
                         removed += 1
         if self.libdir.is_dir():
@@ -159,26 +182,35 @@ class Bridge:
     # ---------------------------------------------------------------- run
 
     def run(self, code: str, timeout: float | None = None, libs: list[dict] | None = None,
-            check: bool = True, document: dict | None = None, allow_dialogs: bool = False) -> dict:
+            check: bool = True, document: dict | None = None, allow_dialogs: bool = False, *,
+            before_prepare: Callable[[str], None] | None = None,
+            before_publish: Callable[[str], None] | None = None,
+            retain_result: bool = False) -> dict:
         """Run code inside Vectorworks; return the bridge's result dict.
         libs: helper libraries (lib_ref) executed before the code.
         check: let the bridge check every vs.* call (types, safety).
         document: {"name", "path"}: the bridge refuses to run when another
         document is active (WrongDocument; nothing ran).
-        allow_dialogs: permit vs.* functions that open a dialog."""
+        allow_dialogs: permit vs.* functions that open a dialog.
+        The optional tracking hooks run on either side of durable job
+        preparation. retain_result keeps the raw result for reconciliation."""
         timeout = self.timeout if timeout is None else timeout
         with self._lock:
             if time.time() - self._housekept > 600:
                 with contextlib.suppress(OSError):
                     self.housekeep()
-            res = self._run_locked(code, timeout, libs, check, document, allow_dialogs)
+            res = self._run_locked(code, timeout, libs, check, document, allow_dialogs,
+                                   before_prepare, before_publish, retain_result)
         err = res.get("error") or ""
         if err.startswith("WrongDocument:"):
             raise WrongDocument(err[len("WrongDocument:"):].strip())
         return res
 
     def _run_locked(self, code: str, timeout: float, libs: list[dict] | None, check: bool,
-                    document: dict | None, allow_dialogs: bool) -> dict:
+                    document: dict | None, allow_dialogs: bool,
+                    before_prepare: Callable[[str], None] | None,
+                    before_publish: Callable[[str], None] | None,
+                    retain_result: bool) -> dict:
         self.jobs.mkdir(parents=True, exist_ok=True)
         self.results.mkdir(parents=True, exist_ok=True)
         job_id = self._new_job_id()
@@ -198,14 +230,27 @@ class Bridge:
         if allow_dialogs:
             job["allow_dialogs"] = True
         tmp = self.jobs / f"{job_id}.tmp"
-        tmp.write_text(json.dumps(job), encoding="utf-8")
+        tracked = retain_result or before_prepare is not None or before_publish is not None
+        if before_prepare is not None:
+            before_prepare(job_id)
+        with tmp.open("w", encoding="utf-8") as stream:
+            json.dump(job, stream)
+            if tracked:
+                stream.flush()
+                os.fsync(stream.fileno())
+        if tracked:
+            sync_directory(self.jobs)
+        if before_publish is not None:
+            before_publish(job_id)
         os.replace(tmp, job_path)
+        if tracked:
+            sync_directory(self.jobs)
 
         t0 = time.monotonic()
         try:
             self.trigger()
         except TriggerError as e:
-            if self._cancel(job_path):
+            if self._cancel(job_path, durable=tracked):
                 self.log(f"trigger failed for job {job_id}: {e}")
                 raise
             # Deliberate: a failed cancel means Vectorworks claimed the job
@@ -222,7 +267,7 @@ class Bridge:
             now = time.monotonic()
             # wall clock too: monotonic time stands still while the Mac sleeps
             if now - t0 >= self.claim_timeout or time.time() - created >= self.claim_timeout:
-                if self._cancel(job_path):
+                if self._cancel(job_path, durable=tracked):
                     msg = self._not_claimed_message()
                     self.log(f"not claimed in {self.claim_timeout:g}s, cancelled {job_id}")
                     err = BridgeTimeout(msg)
@@ -242,7 +287,7 @@ class Bridge:
         next_probe = claimed_at + self.alive_every
         while time.monotonic() < deadline:
             if result_path.exists():
-                res = self._consume(result_path)
+                res = self._consume(result_path, retain=retain_result)
                 self.bridge_version = res.get("bridge_version") or self.bridge_version
                 self.last_timing = {"claim_s": round(claimed_at - t0, 3),
                                     "total_s": round(time.monotonic() - t0, 3),
@@ -257,9 +302,12 @@ class Bridge:
                     raise BridgeError(msg)
             time.sleep(self.poll_interval)
 
-        msg = (f"Vectorworks is still working on this request after {timeout:g}s. It keeps "
-               "running there; its result will be discarded. Check Vectorworks (vw_screenshot) "
-               "and try again with a smaller request.")
+        msg = f"Vectorworks is still working on this request after {timeout:g}s. "
+        if tracked:
+            msg += "Reconcile the stage before submitting another job."
+        else:
+            msg += ("It keeps running there; its result will be discarded. Check Vectorworks "
+                    "(vw_screenshot) and try again with a smaller request.")
         self.log(f"result timeout job {job_id}")
         raise BridgeTimeout(msg)
 
@@ -280,16 +328,18 @@ class Bridge:
                 "also blocks it" + front + "), and " + how + ". "
                 "The request was cancelled and will not run later.")
 
-    def _cancel(self, job_path: Path) -> bool:
+    def _cancel(self, job_path: Path, *, durable: bool = False) -> bool:
         """Rename an unclaimed job to .cancelled. True if it was still unclaimed
         (then it can never run); False if Vectorworks claimed it first."""
         try:
             os.replace(job_path, job_path.with_suffix(".cancelled"))
-            return True
         except FileNotFoundError:
             return False
+        if durable:
+            sync_directory(job_path.parent)
+        return True
 
-    def _consume(self, result_path: Path) -> dict:
+    def _consume(self, result_path: Path, *, retain: bool = False) -> dict:
         for attempt in range(5):
             try:
                 res = json.loads(result_path.read_text(encoding="utf-8"))
@@ -298,6 +348,7 @@ class Bridge:
                 if attempt == 4:
                     raise
                 time.sleep(0.02)
-        with contextlib.suppress(FileNotFoundError):
-            result_path.unlink()
+        if not retain:
+            with contextlib.suppress(FileNotFoundError):
+                result_path.unlink()
         return res

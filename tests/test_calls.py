@@ -64,3 +64,20 @@ def test_call_passes_the_document_to_the_job(root, fake_vs):
     b = make_bridge(root, FakeExecutor(root, fake_vs))
     with pytest.raises(WrongDocument):
         calls.call(b, "current_document", document={"name": "Other"})
+
+
+def test_tracked_call_inlines_vwlib_even_when_bridge_is_warm(root, fake_vs, monkeypatch):
+    b = make_bridge(root, FakeExecutor(root, fake_vs))
+    assert calls.call(b, "current_document") == "Plot.vwx"
+    assert b.supports_libs()
+
+    def refuse_ref(*args):
+        pytest.fail("tracked call used the prunable library cache")
+
+    monkeypatch.setattr(b, "lib_ref", refuse_ref)
+    prepared = []
+    result = calls.call_result(b, "_str", x="literal", before_prepare=prepared.append,
+                               retain_result=True)
+    assert result["value"] == "literal"
+    assert prepared == [result["id"]]
+    assert (root / "results" / f"{result['id']}.json").is_file()
