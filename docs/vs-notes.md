@@ -1171,3 +1171,7 @@ reverted; both censuses ended at their baselines.
   resolved under the original display name with a different UUID. The public
   cleanup action refused that layer, then removed the owned worksheet after
   the original layer was restored. The original circuit remained in place.
+- A fresh stage and cleanup succeeded through the menu bridge with
+  operation-specific preparation receipts enabled. Both receipts named
+  their exact drawing and bridge job. The server retired both queue
+  protection markers after settlement.

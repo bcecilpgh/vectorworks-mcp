@@ -27,6 +27,18 @@ def pair(number=1):
             "destination_device_uuid": "destination", "destination_socket_uuid": "in"}
 
 
+@pytest.fixture
+def legacy_stage(tmp_path, document):
+    store = stages.StageStore(tmp_path / "bridge")
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    with store._connection(write=True) as db:
+        row = db.execute("SELECT payload FROM stages WHERE stage_id=?", (stage["stage_id"],)).fetchone()
+        payload = json.loads(row["payload"])
+        payload.pop("preparation_receipt_version")
+        db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(payload), stage["stage_id"]))
+    return store, store.get(stage["stage_id"])
+
+
 def test_status_on_an_unused_home_does_not_create_state(tmp_path):
     root = tmp_path / "bridge"
     store = stages.StageStore(root)
@@ -286,22 +298,52 @@ def test_abandoned_unbound_stage_releases_slot_and_revokes_old_callback(tmp_path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
-@pytest.mark.parametrize("artifact", ["jobs/{job}.json", "jobs/{job}.running", "jobs/{job}.cancelled",
-                                      "results/{job}.json", "results/{job}.json.tmp"])
-def test_unbound_contradictory_publication_keeps_all_matching_markers_and_reservation(
-        tmp_path, document, artifact):
+@pytest.mark.parametrize("prepare_current", [True, False])
+def test_corrupt_foreign_marker_does_not_block_unbound_recovery(tmp_path, document, prepare_current):
     root = tmp_path / "bridge"
     store = stages.StageStore(root)
     stage = store.reserve_stage(document, pair(), intent())["stage"]
+    foreign_path = tmp_path / "Other.vwx"
+    foreign_path.touch()
+    foreign_document = {"path": str(foreign_path.resolve()), "name": foreign_path.name}
+    foreign = store.reserve_stage(foreign_document, pair(2), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    foreign_job_id = "00000000000000000002-1-000000"
+    with store.operation_lock(stage["operation_id"]):
+        hooks = store.publication_hooks(stage)
+        if prepare_current:
+            hooks["before_prepare"](job_id)
+    with store.operation_lock(foreign["operation_id"]):
+        store.publication_hooks(foreign)["before_prepare"](foreign_job_id)
+    marker = protected_job_marker(root, foreign_job_id)
+    marker.write_text("{")
+
+    reopened = stages.StageStore(root)
+    bridge = Bridge(root, trigger=lambda: None)
+    assert reopened.withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert reopened.active(document["path"]) is None
+    assert not protected_job_marker(root, job_id).exists()
+    assert reopened.withdraw_abandoned(bridge, foreign).state == "unresolved"
+    assert reopened.active(foreign_document["path"]) == foreign
+    assert marker.read_text() == "{"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+@pytest.mark.parametrize("artifact", ["jobs/{job}.json", "jobs/{job}.running", "jobs/{job}.cancelled",
+                                      "results/{job}.json", "results/{job}.json.tmp"])
+def test_legacy_unbound_contradiction_preserves_all_matching_markers_and_reservation(
+        legacy_stage, document, artifact):
+    store, stage = legacy_stage
+    root = store.root
     job_id = "00000000000000000001-1-000000"
     other_job = "00000000000000000002-1-000000"
     sensitive = root / artifact.format(job=job_id)
     sensitive.parent.mkdir(parents=True)
-    hooks = store.publication_hooks(stage)
 
     with store.operation_lock(stage["operation_id"]):
-        hooks["before_prepare"](other_job)
-        hooks["before_prepare"](job_id)
+        store.prepare_evidence(stage["stage_id"])
+        for job in (other_job, job_id):
+            stages.write_evidence(protected_job_marker(root, job), stages.evidence_identity({**stage, "job_id": job}))
         sensitive.write_text(json.dumps({"id": job_id}))
     bridge = Bridge(root, trigger=lambda: None)
     evidence = store.withdraw_abandoned(bridge, stage)
@@ -314,14 +356,16 @@ def test_unbound_contradictory_publication_keeps_all_matching_markers_and_reserv
 
 
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
-@pytest.mark.parametrize("failure", ["discover", "unlink"])
+@pytest.mark.parametrize("failure", ["receipt", "marker", "unlink"])
 def test_unbound_marker_io_failure_keeps_reservation_until_retry(tmp_path, document, monkeypatch, failure):
     root = tmp_path / "bridge"
     store = stages.StageStore(root)
     stage = store.reserve_stage(document, pair(), intent())["stage"]
     job_id = "00000000000000000001-1-000000"
     marker = protected_job_marker(root, job_id)
-    method, failed_path = ("iterdir", marker.parent) if failure == "discover" else ("unlink", marker)
+    prepared = store.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
+    method = "unlink" if failure == "unlink" else "read_text"
+    failed_path = prepared if failure == "receipt" else marker
     file_operation = getattr(Path, method)
 
     def fail(path, *args, **kwargs):
@@ -340,6 +384,79 @@ def test_unbound_marker_io_failure_keeps_reservation_until_retry(tmp_path, docum
     assert store.withdraw_abandoned(bridge, stage).state == "never_ran"
     assert store.active(document["path"]) is None
     assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+def test_legacy_unbound_preparation_marker_is_recoverable(legacy_stage, document):
+    store, stage = legacy_stage
+    bridge = Bridge(store.root, trigger=lambda: None)
+    job_id = "00000000000000000001-1-000000"
+    marker = protected_job_marker(store.root, job_id)
+    with store.operation_lock(stage["operation_id"]):
+        store.prepare_evidence(stage["stage_id"])
+        stages.write_evidence(marker, stages.evidence_identity({**stage, "job_id": job_id}))
+
+    assert store.withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert store.active(document["path"]) is None
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+def test_scoped_preparation_receipt_is_durable_before_marker_publication(tmp_path, document, monkeypatch):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    marker = protected_job_marker(root, job_id)
+    prepared = store.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
+    expected = {**stages.evidence_identity({**stage, "job_id": job_id}), "revision": stage["revision"]}
+    synced = []
+    sync_directory = stages.sync_directory
+    write_evidence = stages.write_evidence
+
+    def record_sync(path):
+        sync_directory(path)
+        synced.append(path)
+
+    def interrupt(path, value):
+        if path == marker:
+            assert json.loads(prepared.read_text()) == expected
+            assert prepared.parent in synced and store.directory in synced
+            raise SystemExit("Simulated stop before shared marker publication")
+        write_evidence(path, value)
+
+    with store.operation_lock(stage["operation_id"]):
+        hooks = store.publication_hooks(stage)
+        monkeypatch.setattr(stages, "sync_directory", record_sync)
+        monkeypatch.setattr(stages, "write_evidence", interrupt)
+        with pytest.raises(SystemExit):
+            hooks["before_prepare"](job_id)
+
+    assert not marker.exists()
+    assert store.withdraw_abandoned(Bridge(root, trigger=lambda: None), stage).state == "never_ran"
+    assert store.active(document["path"]) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+@pytest.mark.parametrize("marker_present", [True, False])
+def test_indexed_operation_keeps_reservation_when_job_left_preparation(tmp_path, document, marker_present):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    marker = protected_job_marker(root, job_id)
+    result = root / "results" / f"{job_id}.json"
+    result.parent.mkdir()
+    with store.operation_lock(stage["operation_id"]):
+        store.publication_hooks(stage)["before_prepare"](job_id)
+        if not marker_present:
+            marker.unlink()
+        result.write_text(json.dumps({"id": job_id}))
+
+    assert store.withdraw_abandoned(Bridge(root, trigger=lambda: None), stage).state == "unresolved"
+    assert store.active(document["path"]) == stage
+    assert marker.exists() is marker_present
+    assert result.is_file()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
@@ -404,6 +521,35 @@ def test_publication_requires_exact_marker_before_binding(tmp_path, document):
     with pytest.raises(stages.StageConflict):
         hooks["before_publish"]("00000000000000000001-1-000000")
     assert store.get(stage["stage_id"])["job_id"] is None
+
+
+def test_new_publication_requires_scoped_preparation_before_binding(tmp_path, document):
+    store = stages.StageStore(tmp_path / "bridge")
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    hooks = store.publication_hooks(stage)
+    stages.write_evidence(protected_job_marker(store.root, job_id), stages.evidence_identity({
+        **stage, "job_id": job_id,
+    }))
+
+    with pytest.raises(stages.StageEvidenceConflict, match="preparation receipt"):
+        hooks["before_publish"](job_id)
+    assert store.get(stage["stage_id"])["job_id"] is None
+
+
+def test_legacy_publication_can_bind_using_its_existing_exact_marker(legacy_stage):
+    store, stage = legacy_stage
+    job_id = "00000000000000000001-1-000000"
+    hooks = store.publication_hooks(stage)
+    identity = stages.evidence_identity({**stage, "job_id": job_id})
+    stages.write_evidence(protected_job_marker(store.root, job_id), identity)
+
+    hooks["before_publish"](job_id)
+
+    bound = store.get(stage["stage_id"])
+    assert bound["job_id"] == job_id
+    intent_path = store.evidence_path(stage["stage_id"], stage["operation_id"], "intent")
+    assert json.loads(intent_path.read_text()) == {**identity, "revision": bound["revision"]}
 
 
 def test_only_settled_operation_releases_job_protection(tmp_path, document):

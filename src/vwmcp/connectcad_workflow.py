@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from vwmcp import calls
 from vwmcp.client import Bridge, BridgeError
 from vwmcp.connectcad_stage import (
+    PREPARATION_RECEIPT_VERSION,
     StageBusy,
     StageConflict,
     StageError,
@@ -389,6 +390,7 @@ def _cleanup(bridge: Bridge, store: StageStore, stage: dict) -> dict:
         cleaning = store.transition(stage["stage_id"], generation(stage), {
             "phase": "cleaning", "verb": "cleanup", "operation_id": operation,
             "job_id": None, "previous_phase": stage["phase"],
+            "preparation_receipt_version": PREPARATION_RECEIPT_VERSION,
         })
         return _mutate(bridge, store, cleaning)
 
