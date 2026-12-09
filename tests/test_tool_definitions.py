@@ -17,6 +17,7 @@ from vwmcp.app import mcp as app_mcp
 
 CONNECTCAD_TOOLS = {
     "vw_get_connectcad_schematic",
+    "vw_trace_connectcad_signal",
     "vw_stage_connectcad_circuit",
     "vw_connectcad_circuit_stage",
 }
@@ -55,7 +56,7 @@ def test_merged_tools_are_gone_and_the_count_is_known():
     assert not names & {"vw_get_pio_parameters", "vw_set_pio_parameters", "vw_exec_file",
                         "vw_list_library_files", "vw_list_library_resources"}
     assert {"vw_list_library", "vw_get_record", "vw_set_record", "vw_exec_python"} <= names
-    assert len(names) == 64  # 61 existing tools plus three ConnectCAD tools
+    assert len(names) == 65  # 61 existing tools plus four ConnectCAD tools
 
 
 def test_connectcad_annotations_and_registration():
@@ -64,6 +65,7 @@ def test_connectcad_annotations_and_registration():
     }
     tools = {t.name: t for t in _tools() if t.name in CONNECTCAD_TOOLS}
     assert tools["vw_get_connectcad_schematic"].annotations.read_only_hint is True
+    assert tools["vw_trace_connectcad_signal"].annotations.read_only_hint is True
     assert tools["vw_stage_connectcad_circuit"].annotations.read_only_hint is False
     assert tools["vw_connectcad_circuit_stage"].annotations.read_only_hint is False
 
@@ -88,6 +90,21 @@ def test_connectcad_stdio_tools_and_schema(tmp_path, disabled):
             if disabled:
                 return
             tools = {t.name: t for t in listed}
+            trace = tools["vw_trace_connectcad_signal"].input_schema
+            assert set(trace["required"]) == {"device_uuid", "socket_uuid"}
+            trace_props = trace["properties"]
+            assert trace_props["device_uuid"]["minLength"] == 1
+            assert trace_props["socket_uuid"]["minLength"] == 1
+            assert trace_props["direction"]["enum"] == ["downstream", "upstream"]
+            assert trace_props["direction"]["default"] == "downstream"
+            assert (trace_props["max_hops"]["minimum"], trace_props["max_hops"]["maximum"], trace_props["max_hops"]["default"]) == (1, 100, 32)
+            assert (trace_props["max_circuits"]["minimum"], trace_props["max_circuits"]["maximum"], trace_props["max_circuits"]["default"]) == (1, 5000, 500)
+            for invalid_args in ({"device_uuid": "", "socket_uuid": "x"},
+                                 {"device_uuid": "x", "socket_uuid": "y", "direction": "both"},
+                                 {"device_uuid": "x", "socket_uuid": "y", "max_hops": 0},
+                                 {"device_uuid": "x", "socket_uuid": "y", "max_circuits": 5001}):
+                invalid_trace = await client.call_tool("vw_trace_connectcad_signal", invalid_args)
+                assert invalid_trace.is_error
             staging = tools["vw_stage_connectcad_circuit"].input_schema
             assert set(staging["required"]) == {
                 "document_path", "source_device_uuid", "source_socket_uuid",
@@ -130,7 +147,13 @@ def unexpected_bridge():
     raise AssertionError("bridge opened for unsupported ConnectCAD write")
 connectcad.get_bridge = unexpected_bridge
 connectcad.sys = SimpleNamespace(platform=sys.argv[1])
-connectcad.vw = lambda name: {"devices": [], "circuits": [], "helper": name}
+connectcad.vw = lambda name: {
+    "document": "Example.vwx", "helper": name,
+    "devices": [{"uuid": "A", "name": "Source", "sockets": [{"uuid": "a", "name": "OUT", "type": "OUT"}]},
+                {"uuid": "B", "name": "Destination", "sockets": [{"uuid": "b", "name": "IN", "type": "IN"}]}],
+    "circuits": [{"uuid": "circuit", "source": {"device": "Source", "socket": "OUT"},
+                  "destination": {"device": "Destination", "socket": "IN"}}],
+}
 mcp.run("stdio")
 """
     params = StdioServerParameters(
@@ -146,6 +169,15 @@ mcp.run("stdio")
             read_result = await client.call_tool("vw_get_connectcad_schematic")
             assert not read_result.is_error
             assert json.loads(read_result.content[0].text)["helper"] == "get_connectcad_schematic"
+            trace_result = await client.call_tool("vw_trace_connectcad_signal", {"device_uuid": "A", "socket_uuid": "a"})
+            assert not trace_result.is_error
+            trace = json.loads(trace_result.content[0].text)
+            assert trace["document"] == "Example.vwx"
+            assert [(c["uuid"], c["hop"]) for c in trace["circuits"]] == [("circuit", 1)]
+            assert trace["stops"][0]["reason"] == "device_routing_unknown"
+            wrong_owner = await client.call_tool("vw_trace_connectcad_signal", {"device_uuid": "B", "socket_uuid": "a"})
+            assert wrong_owner.is_error
+            assert "does not belong" in wrong_owner.content[0].text
             for tool, arguments in (
                 ("vw_stage_connectcad_circuit", {
                     "document_path": str(tmp_path / "Drawing.vwx"),

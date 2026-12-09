@@ -33,9 +33,10 @@ def test_tools_off_groups():
     assert "vw_export_geometry" not in off and "vw_ping" not in off
 
 
-def test_tools_off_connectcad_hides_inventory_and_both_stage_tools():
+def test_tools_off_connectcad_hides_all_tools():
     assert sorted(config.tools_off({"VWMCP_TOOLS_OFF": " ConnectCAD "})) == [
         "vw_connectcad_circuit_stage", "vw_get_connectcad_schematic", "vw_stage_connectcad_circuit",
+        "vw_trace_connectcad_signal",
     ]
 
 

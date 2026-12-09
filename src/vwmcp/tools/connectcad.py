@@ -7,6 +7,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from vwmcp.app import READ, WRITE, get_bridge, mcp, vw
+from vwmcp.connectcad_trace import _validate_request, trace_signal
 
 
 @mcp.tool(annotations=READ)
@@ -19,6 +20,30 @@ def vw_get_connectcad_schematic() -> dict:
     referenced layers, symbol definitions, viewport contents, and nested adapters.
     """
     return vw("get_connectcad_schematic")
+
+
+@mcp.tool(annotations=READ)
+def vw_trace_connectcad_signal(
+    device_uuid: Annotated[str, Field(min_length=1, strict=True, description="UUID of the starting ConnectCAD Device from the schematic inventory.")],
+    socket_uuid: Annotated[str, Field(min_length=1, strict=True, description="UUID of a Socket belonging to the starting Device.")],
+    direction: Annotated[Literal["downstream", "upstream"], Field(description="Follow recorded circuits downstream from OUT/IO, or upstream from IN/IO.")] = "downstream",
+    max_hops: Annotated[int, Field(ge=1, le=100, strict=True, description="Maximum recorded circuit hops to follow, from 1 through 100.")] = 32,
+    max_circuits: Annotated[int, Field(ge=1, le=5000, strict=True, description="Maximum circuit evidence records to return, from 1 through 5000.")] = 500,
+) -> dict:
+    """Trace recorded ConnectCAD circuits from one Socket using a single active-document inventory snapshot.
+
+    Continues only through the exact same IO Socket. Separate Device sockets
+    never imply an internal route. Literal endpoint names can be ambiguous or
+    unresolved; stops preserve those limits. Excludes referenced layers,
+    symbol definitions, viewport contents, and nested adapters. Does not report
+    electrical compatibility or active switching state. Read again after changes.
+    """
+    try:
+        _validate_request(device_uuid, socket_uuid, direction, max_hops, max_circuits)
+        return trace_signal(vw("get_connectcad_schematic"), device_uuid, socket_uuid,
+                            direction, max_hops, max_circuits)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=WRITE)

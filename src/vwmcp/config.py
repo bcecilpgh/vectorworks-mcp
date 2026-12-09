@@ -76,7 +76,8 @@ TOOL_GROUPS = {
     ],
     "drawing": ["vw_apply_class_standard", "vw_create_sheet"],
     "connectcad": [
-        "vw_get_connectcad_schematic", "vw_stage_connectcad_circuit", "vw_connectcad_circuit_stage",
+        "vw_get_connectcad_schematic", "vw_trace_connectcad_signal",
+        "vw_stage_connectcad_circuit", "vw_connectcad_circuit_stage",
     ],
 }
 
