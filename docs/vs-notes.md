@@ -1177,3 +1177,26 @@ reverted; both censuses ended at their baselines.
   protection markers after settlement. A repeat run with the preparation
   job ID pinned in SQLite confirmed the same results and matched each
   preparation revision to its subsequent bound revision.
+
+### ConnectCAD fork pilot on Vectorworks 2026 Update 7
+
+- The packaged stdio server read a disposable copy of a real AV drawing.
+  It returned 39 devices, 345 sockets, and 99 circuits. Ten viewports caused
+  the current write census to refuse the drawing. All 99 circuit records
+  had blank internal endpoint IDs. Exactly 195 of 198 endpoint references
+  resolved to one literal Device and Socket pair. Ten IO sockets each
+  appeared on both an incoming and an outgoing circuit with uniquely
+  resolved endpoints. These counts came from read jobs.
+- In a separate control drawing, both previously unused sockets and the
+  literal worksheet row carried `HDMI`. The native command added one
+  attached HDMI circuit and preserved the full original circuit record.
+  The new record had one circuit at each socket and both internal endpoint
+  IDs blank. Saving and reopening returned the same circuit UUID, both
+  endpoint names, and the same signal.
+  [Creating circuits from a worksheet](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Creating_circuits_from_a_worksheet.htm)
+- In a copy of the shipped sample, Object Info **Save as Symbol** created a
+  reusable Device resource. In a fresh drawing, `vw_list_library` found
+  the exact symbol. `vw_import_resource` and `vw_insert_symbol` placed a
+  native Device with the original make and model. All four socket names,
+  directions, signal values, and connectors matched the library device.
+  [Placing a device symbol](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Placing_a_basic_device_or_device_symbol.htm)

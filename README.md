@@ -247,13 +247,17 @@ jobs and picker scripts keep the drawing checks from the build that
 created them.
 [Claude configuration](docs/claude-config.md#connectcad-bridge-home)
 
-## Skill: recipes for Claude
+## Skills for Claude
 
 `skills/vectorworks-spotlight/SKILL.md` teaches Claude the session-start
 document check, the safety rules and step-by-step recipes (hang fixtures,
 hookup import, MVR pre-flight, platforms, troubleshooting). Claude Code:
 copy the folder into `~/.claude/skills/`. Claude Desktop: paste the file's
 text into a project's instructions.
+
+The [ConnectCAD skill](skills/vectorworks-connectcad/SKILL.md) covers
+schematic inventory, following recorded endpoints, placing devices with
+their sockets, and the native circuit worksheet workflow.
 
 ## Your drawing data and NDAs
 
