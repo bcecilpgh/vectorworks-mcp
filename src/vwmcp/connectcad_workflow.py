@@ -11,6 +11,7 @@ from vwmcp.connectcad_stage import (
     StageBusy,
     StageConflict,
     StageError,
+    StageEvidenceConflict,
     StageStore,
     attempt_token,
     document_path,
@@ -108,9 +109,35 @@ def _owned_patch(stage: dict, owned: dict | None) -> dict:
     }
 
 
+def _matches_historical_worksheet_result(stage: dict, outcome: dict, patch: dict) -> bool:
+    """Recognize an exact result published before reservations recorded the layer UUID."""
+    if "layer_uuid" in outcome or not isinstance(stage.get("layer"), str) or not stage["layer"]:
+        return False
+    if any(outcome.get(key) != stage[key] for key in ("document", "stage_id", "layer")):
+        return False
+
+    names = (stage["worksheet_name"],)
+    if stage["verb"] == "stage":
+        uuid = patch.get("worksheet_uuid")
+        if outcome["status"] == "cleaned":
+            names += (stage["temporary_worksheet_name"],)
+        elif not isinstance(outcome.get("staging_census"), dict):
+            return False
+    else:
+        if outcome["status"] != "cleaned":
+            return False
+        uuid = stage.get("worksheet_uuid")
+
+    name = outcome.get("worksheet_name")
+    return (isinstance(uuid, str) and bool(uuid) and outcome.get("worksheet_uuid") == uuid
+            and isinstance(name, str) and bool(name) and name in names)
+
+
 def _settle_mutation(store: StageStore, stage: dict) -> dict:
     evidence = store.observe(stage)
     verb = stage["verb"]
+    if evidence.state == "unresolved":
+        raise StageEvidenceConflict("The worksheet operation evidence could not be reconciled")
     if evidence.state == "never_ran":
         if stage["job_id"] is None:
             return stage
@@ -122,11 +149,18 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
     outcome = evidence.outcome or {}
     status = outcome.get("status")
     patch = {"phase": "unresolved", "operation_error": outcome.get("error")}
-    if status in ("ready", "cleaned") and not _matches_drawing_context(stage, outcome):
-        patch["operation_error"] = "The worksheet result lacks the pinned drawing and layer identity"
-        status = None
     if verb == "stage":
         patch.update(_owned_patch(stage, evidence.owned))
+    if status in ("ready", "cleaned"):
+        if "layer_uuid" not in stage:
+            if not _matches_historical_worksheet_result(stage, outcome, patch):
+                raise StageEvidenceConflict(
+                    "The historical worksheet result conflicts with the reserved drawing, layer, or worksheet"
+                )
+        elif not _matches_drawing_context(stage, outcome):
+            patch["operation_error"] = "The worksheet result lacks the pinned drawing and layer identity"
+            status = None
+    if verb == "stage":
         owned = "worksheet_uuid" in patch
         if status == "not_staged" and not evidence.owned:
             patch["phase"] = "not_staged"
@@ -158,14 +192,18 @@ def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
     current = store.get(stage["stage_id"])
     if current["operation_id"] != operation:
         return _response(current)
-    if current["job_id"] is None:
-        # The synchronous publisher exited before binding, so queue publication was impossible.
-        current = store.revoke_unbound(current) or current
-    else:
-        try:
+    try:
+        if current["job_id"] is None:
+            released = store.revoke_unbound(current)
+            if released is None:
+                raise StageEvidenceConflict("The unbound worksheet operation evidence could not be reconciled")
+            current = released
+        else:
             current = _settle_mutation(store, current)
-        except StageConflict as exc:
-            return _response(store.get(stage["stage_id"]), "stage_busy", error=str(exc))
+    except StageEvidenceConflict as exc:
+        return _response(store.get(stage["stage_id"]), "unresolved", error=str(exc))
+    except StageConflict as exc:
+        return _response(store.get(stage["stage_id"]), "stage_busy", error=str(exc))
     if current["operation_id"] == operation:
         return _response(current, "unresolved", error=error or "The worksheet job is still unresolved")
     message = current.get("operation_error") or error
@@ -211,7 +249,8 @@ def _reconcile(bridge: Bridge, store: StageStore, stage: dict) -> dict:
         return stage
     identifier = stage["stage_id"]
     operation = stage["operation_id"]
-    store.withdraw_abandoned(bridge, stage)
+    if store.withdraw_abandoned(bridge, stage).state == "unresolved":
+        raise StageEvidenceConflict("The worksheet operation evidence could not be reconciled")
     try:
         with store.operation_lock(operation):
             current = store.get(identifier)
@@ -370,8 +409,6 @@ def circuit_stage_action(bridge: Bridge, store: StageStore, stage_id: str, actio
     try:
         if action != "verify" and (action == "cleanup" or stage.get("verb") == "stage"):
             stage = _reconcile(bridge, store, stage)
-            if stage.get("verb") in ("stage", "cleanup") and store.observe(stage).state == "unresolved":
-                return _response(stage, "unresolved", error="The worksheet operation evidence could not be reconciled")
         if stage["phase"] not in ("cleaned", "not_staged") and not _has_layer_pin(stage):
             return _response(stage, "unresolved", error="The stage lacks a pinned design layer identity")
         if action == "verify":
@@ -379,5 +416,7 @@ def circuit_stage_action(bridge: Bridge, store: StageStore, stage_id: str, actio
         if action == "authorize":
             return _authorize(bridge, store, stage, token)
         return _cleanup(bridge, store, stage)
+    except StageEvidenceConflict as exc:
+        return _response(store.get(stage_id), "unresolved", error=str(exc))
     except (StageBusy, StageConflict) as exc:
         return _response(store.get(stage_id), "stage_busy", error=str(exc))

@@ -237,8 +237,14 @@ or trusted independent evidence that the old picker is closed and cannot
 submit, then use the original ID to verify the observed outcome. If the
 invocation lacks a return receipt and the original process may still be
 alive, the stage stays reserved. Cleanup can reconcile interrupted worksheet
-work after quiescence and exact ownership are proven. See the bridge home
-requirements for recovery and rollback.
+work after quiescence and exact ownership are proven.
+
+Before updating a ConnectCAD preview, finish active stages using the
+original build and bridge home. Close any picker, verify the outcome, and
+complete cleanup. Wait for issued bridge jobs to settle and for every active
+stage to reach `cleaned` or `not_staged` before switching builds. Queued
+jobs and picker scripts keep the drawing checks from the build that
+created them.
 [Claude configuration](docs/claude-config.md#connectcad-bridge-home)
 
 ## Skill: recipes for Claude

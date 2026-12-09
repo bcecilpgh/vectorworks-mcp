@@ -31,6 +31,10 @@ class StageConflict(StageError):
     """The supplied operation no longer owns the stage."""
 
 
+class StageEvidenceConflict(StageConflict):
+    """Worksheet operation evidence changed during settlement."""
+
+
 _GENERATION = ("revision", "phase", "attempt_id", "operation_id")
 _BRIDGE_JOB_ID = re.compile(r"\d{20}-\d+-\d{6,}\Z")
 _PHASES = frozenset({"staging", "ready", "authorizing", "authorized", "verified",
@@ -313,7 +317,9 @@ class StageStore:
                 return JobEvidence("unresolved")
             return JobEvidence("never_ran")
         if raw is not None and raw.get("never_ran") is True:
-            return JobEvidence("never_ran" if owned is None and terminal is None else "unresolved")
+            if raw["ok"] is not False or any(x is not None for x in (raw.get("value"), owned, terminal)):
+                return JobEvidence("unresolved")
+            return JobEvidence("never_ran")
         if terminal is not None:
             outcome = terminal.get("outcome")
             if not isinstance(outcome, dict) or (
@@ -328,43 +334,58 @@ class StageStore:
 
     def revoke_unbound(self, stage: dict) -> dict | None:
         """Release the exact unbound generation while holding its operation lock."""
-        if stage["job_id"] is not None:
-            raise StageConflict("A bound worksheet job cannot be revoked as unbound")
-        phase = "not_staged" if stage["verb"] == "stage" else stage.get("previous_phase")
+        current = self.get(stage["stage_id"])
+        if (current is None or generation(current) != generation(stage)
+                or current["job_id"] is not None or current["operation_id"] is None):
+            raise StageConflict("The worksheet operation is no longer provably unbound")
+        phase = "not_staged" if current["verb"] == "stage" else current.get("previous_phase")
         if phase not in {"not_staged", "ready", "verified", "invalid", "unresolved"}:
             return None
-        revoked = self.transition(stage["stage_id"], generation(stage), {
+        # Keep the reservation recoverable if the process stops during marker retirement.
+        if not self._retire_preparation_markers(current):
+            return None
+        return self.transition(current["stage_id"], generation(current), {
             "phase": phase, "operation_id": None, "verb": None, "last_mutation": "never_ran",
         })
-        self._retire_preparation_markers(stage)
-        return revoked
 
-    def _retire_preparation_markers(self, stage: dict) -> None:
+    def _retire_preparation_markers(self, stage: dict) -> bool:
         directory = self.directory / "protected_jobs"
         try:
-            markers = list(directory.iterdir())
-        except FileNotFoundError:
-            return
-        except OSError:
-            log.warning("Could not inspect protection markers for worksheet operation %s", stage["operation_id"])
-            return
-
-        for marker in markers:
-            job_id = marker.name
-            if not _BRIDGE_JOB_ID.fullmatch(job_id):
-                continue
             try:
+                markers = list(directory.iterdir())
+            except FileNotFoundError:
+                return True
+            exact_markers = []
+            for marker in markers:
+                job_id = marker.name
+                if not _BRIDGE_JOB_ID.fullmatch(job_id):
+                    continue
                 if _read_evidence(marker) != evidence_identity({**stage, "job_id": job_id}):
                     continue
-                jobs, results = self.root / "jobs", self.root / "results"
-                artifacts = (jobs / f"{job_id}.json", jobs / f"{job_id}.running", jobs / f"{job_id}.cancelled",
-                             results / f"{job_id}.json", results / f"{job_id}.json.tmp")
-                if any(path.exists() for path in artifacts):
-                    continue
+                if self._job_left_preparation(job_id):
+                    log.warning("Found publication evidence for unbound worksheet job %s", job_id)
+                    return False
+                exact_markers.append(marker)
+            for marker in exact_markers:
                 marker.unlink()
-                sync_directory(directory)
-            except (OSError, StageError):
-                log.warning("Retained the protection marker for worksheet job %s", job_id)
+            # Sync even when a previous recovery stopped after unlinking the last marker.
+            sync_directory(directory)
+        except (OSError, StageError):
+            log.warning("Could not retire preparation markers for worksheet operation %s", stage["operation_id"])
+            return False
+        return True
+
+    def _job_left_preparation(self, job_id: str) -> bool:
+        jobs, results = self.root / "jobs", self.root / "results"
+        artifacts = (jobs / f"{job_id}.json", jobs / f"{job_id}.running", jobs / f"{job_id}.cancelled",
+                     results / f"{job_id}.json", results / f"{job_id}.json.tmp")
+        for artifact in artifacts:
+            try:
+                artifact.lstat()
+            except FileNotFoundError:
+                continue
+            return True
+        return False
 
     def withdraw_abandoned(self, bridge: Bridge, stage: dict) -> JobEvidence:
         """Withdraw an exact unclaimed job only after the publisher releases its lock."""
@@ -391,10 +412,10 @@ class StageStore:
     def settle(self, stage: dict, patch: dict, *, expected_evidence: JobEvidence) -> dict:
         """Commit against the evidence that produced the patch before retiring queue protection."""
         evidence = self.observe(stage)
+        if evidence != expected_evidence:
+            raise StageEvidenceConflict("The worksheet outcome evidence changed before settlement")
         if evidence.state not in {"never_ran", "quiescent", "terminal"}:
             raise StageConflict("The worksheet operation has no proven terminal outcome")
-        if evidence != expected_evidence:
-            raise StageConflict("The worksheet outcome evidence changed before settlement")
         settled = self.transition(stage["stage_id"], generation(stage), {
             **patch, "operation_id": None, "job_id": None, "verb": None,
             "last_mutation": evidence.state,

@@ -156,6 +156,144 @@ def test_legacy_owned_stage_cannot_be_mutated_without_a_layer_pin(rig):
     assert rig.calls == []
 
 
+@pytest.fixture
+def historical_receipt(rig):
+    def publish(verb, status, **overrides):
+        worksheet_uuid = str(uuid4())
+        staged = rig.store.reserve_stage(rig.target, rig.pair, {
+            "stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage",
+            "layer": "Design Layer-1", "worksheet_name": "Historical Worksheet",
+            "temporary_worksheet_name": "Historical Temporary Worksheet",
+        })["stage"]
+        job_id = "00000000000000000099-1-000000"
+        if verb == "cleanup":
+            staged = rig.store.transition(staged["stage_id"], generation(staged), {
+                "phase": "cleaning", "verb": "cleanup", "operation_id": uuid4().hex,
+                "previous_phase": "ready", "worksheet_uuid": worksheet_uuid,
+            })
+        hooks = rig.store.publication_hooks(staged)
+        hooks["before_prepare"](job_id)
+        hooks["before_publish"](job_id)
+        bound = rig.store.get(staged["stage_id"])
+        identity = evidence_identity(bound)
+        if verb == "stage":
+            write_evidence(rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "owned"), dict(
+                identity, worksheet_uuid=worksheet_uuid, worksheet_name=bound["temporary_worksheet_name"],
+                worksheet_final_name=bound["worksheet_name"],
+            ))
+        name_field = "temporary_worksheet_name" if verb == "stage" and status == "cleaned" else "worksheet_name"
+        outcome = dict({
+            "status": status, "document": rig.target, "stage_id": bound["stage_id"], "layer": bound["layer"],
+            "worksheet_uuid": worksheet_uuid, "worksheet_name": bound[name_field],
+        }, **overrides)
+        if status == "ready":
+            outcome["staging_census"] = rig.census
+        path = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "terminal")
+        write_evidence(path, dict(identity, outcome=outcome))
+        return bound
+
+    return publish
+
+
+@pytest.mark.parametrize("verb", ["stage", "cleanup"])
+def test_completed_historical_cleanup_releases_drawing_without_a_bridge_job(rig, historical_receipt, verb):
+    bound = historical_receipt(verb, "cleaned")
+    identifier = bound["stage_id"]
+    assert rig.action(identifier, "status")["status"] == "pending_result"
+    assert rig.action(identifier, "cleanup")["status"] == "cleaned"
+    assert rig.calls == []
+    assert rig.store.get(identifier)["job_id"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.store.active(rig.target["path"]) is None
+    new = rig.stage()
+    assert new["status"] == "ready"
+    assert new["stage_id"] != identifier
+
+
+@pytest.mark.parametrize(("field", "wrong_value"), [
+    ("document", {"name": "Wrong.vwx", "path": "/Wrong.vwx"}),
+    ("layer", "Different Layer"), ("worksheet_uuid", "different-uuid"), ("worksheet_name", "Other Sheet"),
+    ("layer_uuid", "655fc602-9a28-4ba3-9019-0a272ce73bd1"), ("stage_id", "different-stage-id"),
+])
+def test_historical_cleanup_only_settles_exact_evidence(rig, historical_receipt, field, wrong_value):
+    bound = historical_receipt("cleanup", "cleaned", **{field: wrong_value})
+    result = rig.action(bound["stage_id"], "cleanup")
+    assert result["status"] == "unresolved"
+    assert "historical worksheet result" in result["error"]
+    assert rig.calls == []
+    assert rig.store.active(rig.target["path"]) == bound
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+
+
+def test_historical_ready_receipt_records_ownership_but_blocks_new_operations(rig, historical_receipt):
+    bound = historical_receipt("stage", "ready")
+    identifier = bound["stage_id"]
+    result = rig.action(identifier, "authorize", str(uuid4()))
+    assert result["status"] == "unresolved"
+    assert "pinned design layer" in result["error"]
+    assert rig.store.get(identifier)["phase"] == "ready"
+    assert rig.store.get(identifier)["job_id"] is None
+    assert rig.store.get(identifier)["worksheet_uuid"] == result["worksheet_uuid"]
+    assert rig.action(identifier, "cleanup")["status"] == "unresolved"
+    assert rig.calls == []
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_settlement_reread_conflict_preserves_evidence_and_reports_unresolved(
+    rig, historical_receipt, monkeypatch, recovery,
+):
+    bound = historical_receipt("cleanup", "cleaned") if recovery else None
+    real_observe = StageStore.observe
+    observations = []
+
+    def contradict_after_observe(store, stage):
+        result = real_observe(store, stage)
+        observations.append(stage)
+        if len(observations) == (2 if recovery else 1):
+            assert result.state == "terminal"
+            raw = store.root / "results" / (stage["job_id"] + ".json")
+            raw.parent.mkdir(exist_ok=True)
+            write_evidence(raw, {"id": stage["job_id"], "ok": True, "value": {"status": "not_staged"}})
+        return result
+
+    monkeypatch.setattr(StageStore, "observe", contradict_after_observe)
+    result = rig.action(bound["stage_id"], "cleanup") if recovery else rig.stage()
+    assert result["status"] == "unresolved"
+    assert "evidence changed before settlement" in result["error"]
+    current = rig.store.active(rig.target["path"])
+    assert current == observations[0]
+    assert protected_job_marker(rig.store.root, current["job_id"]).exists()
+    assert real_observe(rig.store, current).state == "unresolved"
+
+
+def test_unbound_conflict_surfaces_unresolved_at_publication_and_recovery(rig, monkeypatch):
+    original = calls.call_result
+    job_id = "00000000000000000099-1-000000"
+    queued = rig.bridge.jobs / (job_id + ".json")
+
+    def contradict_before_binding(bridge, name, **job):
+        if name != "connectcad_circuit_job":
+            return original(bridge, name, **job)
+        job["before_prepare"](job_id)
+        queued.parent.mkdir()
+        write_evidence(queued, {"id": job_id})
+        raise OSError("publisher interrupted before binding")
+
+    monkeypatch.setattr(calls, "call_result", contradict_before_binding)
+    interrupted = rig.stage()
+    assert interrupted["status"] == "unresolved"
+    assert "unbound worksheet operation evidence" in interrupted["error"]
+    identifier = interrupted["stage_id"]
+    unbound = rig.store.get(identifier)
+    assert unbound["job_id"] is None and unbound["phase"] == "staging"
+    result = rig.action(identifier, "cleanup")
+    assert result["status"] == "unresolved"
+    assert "evidence could not be reconciled" in result["error"]
+    assert rig.store.active(rig.target["path"]) == unbound
+    assert queued.exists() and protected_job_marker(rig.store.root, job_id).exists()
+    assert rig.calls == ["identify", "inspect_pair"]
+
+
 def test_explicit_reconciliation_distinguishes_malformed_evidence_from_pending(rig):
     def interrupt_with_corrupt_result(stage):
         path = rig.store.root / "results" / (stage["job_id"] + ".json")

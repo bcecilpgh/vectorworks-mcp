@@ -2,6 +2,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -159,6 +160,33 @@ def test_retained_owned_and_terminal_receipts_survive_missing_raw_result(tmp_pat
     assert store.observe(stage).state == "unresolved"
 
 
+@pytest.mark.parametrize(("raw_fields", "receipt_kind", "expected"), [
+    ({"ok": False}, None, "never_ran"),
+    ({"ok": False, "value": None}, None, "never_ran"),
+    ({"ok": True}, None, "unresolved"),
+    ({"ok": False, "value": {}}, None, "unresolved"),
+    ({"ok": False}, "owned", "unresolved"),
+    ({"ok": False}, "terminal", "unresolved"),
+])
+def test_never_ran_requires_consistent_bridge_evidence(tmp_path, document, raw_fields, receipt_kind, expected):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    hooks = store.publication_hooks(stage)
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    stage = store.get(stage["stage_id"])
+    raw = root / "results" / f"{job_id}.json"
+    raw.parent.mkdir()
+    stages.write_evidence(raw, {"id": job_id, "never_ran": True, **raw_fields})
+    if receipt_kind:
+        receipt = store.evidence_path(stage["stage_id"], stage["operation_id"], receipt_kind)
+        stages.write_evidence(receipt, stages.evidence_identity(stage))
+
+    assert store.observe(stage).state == expected
+
+
 @pytest.mark.parametrize("publish_after", [1, 2])
 def test_concurrent_receipt_publication_preserves_terminal_outcome_and_ownership(
         tmp_path, document, monkeypatch, publish_after):
@@ -258,24 +286,115 @@ def test_abandoned_unbound_stage_releases_slot_and_revokes_old_callback(tmp_path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
-@pytest.mark.parametrize("artifact", ["jobs/{job}.json", "jobs/{job}.running", "results/{job}.json"])
-def test_revoking_unbound_operation_retains_marker_for_contradictory_publication(
+@pytest.mark.parametrize("artifact", ["jobs/{job}.json", "jobs/{job}.running", "jobs/{job}.cancelled",
+                                      "results/{job}.json", "results/{job}.json.tmp"])
+def test_unbound_contradictory_publication_keeps_all_matching_markers_and_reservation(
         tmp_path, document, artifact):
     root = tmp_path / "bridge"
     store = stages.StageStore(root)
     stage = store.reserve_stage(document, pair(), intent())["stage"]
     job_id = "00000000000000000001-1-000000"
+    other_job = "00000000000000000002-1-000000"
     sensitive = root / artifact.format(job=job_id)
     sensitive.parent.mkdir(parents=True)
+    hooks = store.publication_hooks(stage)
+
+    with store.operation_lock(stage["operation_id"]):
+        hooks["before_prepare"](other_job)
+        hooks["before_prepare"](job_id)
+        sensitive.write_text(json.dumps({"id": job_id}))
+    bridge = Bridge(root, trigger=lambda: None)
+    evidence = store.withdraw_abandoned(bridge, stage)
+
+    assert evidence.state == "unresolved"
+    assert store.active(document["path"]) == stage
+    assert protected_job_marker(root, job_id).is_file()
+    assert protected_job_marker(root, other_job).is_file()
+    assert sensitive.is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+@pytest.mark.parametrize("failure", ["discover", "unlink"])
+def test_unbound_marker_io_failure_keeps_reservation_until_retry(tmp_path, document, monkeypatch, failure):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    marker = protected_job_marker(root, job_id)
+    method, failed_path = ("iterdir", marker.parent) if failure == "discover" else ("unlink", marker)
+    file_operation = getattr(Path, method)
+
+    def fail(path, *args, **kwargs):
+        if path == failed_path:
+            raise OSError("injected protection marker I/O failure")
+        return file_operation(path, *args, **kwargs)
 
     with store.operation_lock(stage["operation_id"]):
         store.publication_hooks(stage)["before_prepare"](job_id)
-        sensitive.write_text(json.dumps({"id": job_id}))
-        settled = store.revoke_unbound(stage)
+        with monkeypatch.context() as failing:
+            failing.setattr(Path, method, fail)
+            assert store.revoke_unbound(stage) is None
+    assert store.active(document["path"]) == stage
+    assert marker.is_file()
+    bridge = Bridge(root, trigger=lambda: None)
+    assert store.withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert store.active(document["path"]) is None
+    assert not marker.exists()
 
-    assert settled["phase"] == "not_staged"
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+def test_unbound_marker_retirement_precedes_cas_and_crash_leaves_stage_recoverable(
+        tmp_path, document, monkeypatch):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    marker = protected_job_marker(root, job_id)
+    bridge = Bridge(root, trigger=lambda: None)
+    bridge.jobs.mkdir()
+    prepared = bridge.jobs / f"{job_id}.tmp"
+    synced = []
+    sync_directory = stages.sync_directory
+
+    def track_sync(path):
+        synced.append(path)
+        sync_directory(path)
+
+    def interrupt(_stage_id, _expected, _patch):
+        assert not marker.exists()
+        assert marker.parent in synced
+        assert prepared.is_file()
+        raise SystemExit("Simulated stop before database transition")
+
+    with store.operation_lock(stage["operation_id"]):
+        store.publication_hooks(stage)["before_prepare"](job_id)
+        prepared.write_text(json.dumps({"id": job_id}))
+        with monkeypatch.context() as failing:
+            failing.setattr(stages, "sync_directory", track_sync)
+            failing.setattr(store, "transition", interrupt)
+            with pytest.raises(SystemExit):
+                store.revoke_unbound(stage)
+    assert store.active(document["path"]) == stage
+    assert prepared.is_file()
+    assert stages.StageStore(root).withdraw_abandoned(bridge, stage).state == "never_ran"
+    assert store.active(document["path"]) is None
+    assert bridge.housekeep(now=prepared.stat().st_mtime + 7200) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+def test_stale_unbound_revoke_never_touches_recoverable_preparation_marker(tmp_path, document):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    with store.operation_lock(stage["operation_id"]):
+        store.publication_hooks(stage)["before_prepare"](job_id)
+        replacement = store.transition(stage["stage_id"], stages.generation(stage), {})
+        with pytest.raises(stages.StageConflict):
+            store.revoke_unbound(stage)
+
+    assert store.active(document["path"]) == replacement
     assert protected_job_marker(root, job_id).is_file()
-    assert sensitive.is_file()
 
 
 def test_publication_requires_exact_marker_before_binding(tmp_path, document):
@@ -339,7 +458,7 @@ def test_settlement_rechecks_the_evidence_used_for_its_patch(tmp_path, document,
         assert result["phase"] == "ready"
         assert not marker.exists()
     else:
-        with pytest.raises(stages.StageConflict):
+        with pytest.raises(stages.StageEvidenceConflict):
             store.settle(stage, {"phase": "unresolved"}, expected_evidence=initial)
         assert store.get(stage["stage_id"]) == stage
         assert marker.is_file()

@@ -73,6 +73,15 @@ without that file it uses `~/.vwmcp`. The menu command stays the same.
 
 ## ConnectCAD bridge home
 
+Before updating a ConnectCAD preview build, finish each active stage with
+the build that created it. Close the picker, verify its outcome, and run
+cleanup from the original drawing and layer. Resume the update when each
+stage is `cleaned` or `not_staged` and its bridge jobs have settled. Queued
+jobs and issued picker scripts carry the version of the drawing checks
+that generated them. If you already updated with work pending, pause bridge
+jobs and use the original build and bridge home to finish that work before
+running the new build.
+
 Before enabling circuit writes, stop older MCP servers and `vwmcp doctor`
 processes using the same `VWMCP_HOME`. Every server and Doctor using that home
 must recognize ConnectCAD's protected-job markers so recovery can retain
