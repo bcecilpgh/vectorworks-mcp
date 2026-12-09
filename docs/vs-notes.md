@@ -1231,3 +1231,14 @@ reverted; both censuses ended at their baselines.
   on the active design layer refused the viewport census before creating
   a stage. All four original source hashes were unchanged, and the real
   drawing copy remained byte-identical to its source.
+- A separate presentation copy had oversized Circuit labels with a 1-inch
+  schematic grid against imported 4 mm socket spacing. Native font-size
+  changes alone did not fix them. Layer scale 1:1 with Scale Text off,
+  native Arrow-to-Polyline changes on both Circuits, ConnectCAD Settings
+  grid X/Y at 4 mm, and **Tools > Utilities > Reset All Plug-Ins** corrected
+  the display; four native objects were fitted. Save, Close and Open
+  preserved that copy's full post-adjustment records, both attached HDMI
+  and LINE circuits, and the HDMI UUID; the owned worksheet was absent.
+  The original verified demo and real drawing copy were unchanged. This
+  presentation check is separate from the original-record preservation
+  controls above. [Grid and scale guidance](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Getting_started_with_ConnectCAD.htm)

@@ -368,7 +368,8 @@ class StageStore:
             terminal = _read_evidence(self.evidence_path(stage_id, operation_id, "terminal"))
             owned = _read_evidence(self.evidence_path(stage_id, operation_id, "owned"))
             cancelled = _read_evidence(self.root / "jobs" / f"{job_id}.cancelled")
-        except StageError:
+            executing = _artifact_exists(self.evidence_path(stage_id, operation_id, "executing"))
+        except (StageError, OSError):
             return JobEvidence("unresolved")
         for receipt in (owned, terminal):
             if receipt is not None and any(receipt.get(k) != v for k, v in identity.items()):
@@ -376,11 +377,11 @@ class StageStore:
         if raw is not None and (raw.get("id") != job_id or not isinstance(raw.get("ok"), bool)):
             return JobEvidence("unresolved")
         if cancelled is not None:
-            if cancelled.get("id") != job_id or any(x is not None for x in (raw, owned, terminal)):
+            if executing or cancelled.get("id") != job_id or any(x is not None for x in (raw, owned, terminal)):
                 return JobEvidence("unresolved")
             return JobEvidence("never_ran")
         if raw is not None and raw.get("never_ran") is True:
-            if raw["ok"] is not False or any(x is not None for x in (raw.get("value"), owned, terminal)):
+            if executing or raw["ok"] is not False or any(x is not None for x in (raw.get("value"), owned, terminal)):
                 return JobEvidence("unresolved")
             return JobEvidence("never_ran")
         if terminal is not None:

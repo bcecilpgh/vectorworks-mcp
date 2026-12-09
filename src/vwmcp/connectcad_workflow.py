@@ -169,6 +169,8 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
             status = None
     if verb == "stage":
         owned = "worksheet_uuid" in patch
+        if status == "ready" and not owned:
+            raise StageEvidenceConflict("The ready worksheet result requires its exact ownership receipt")
         if status == "not_staged" and not evidence.owned:
             patch["phase"] = "not_staged"
         elif status == "ready" and owned:

@@ -201,6 +201,49 @@ def test_never_ran_requires_consistent_bridge_evidence(tmp_path, document, raw_f
     assert store.observe(stage).state == expected
 
 
+@pytest.mark.parametrize("negative", ["cancelled", "raw"])
+@pytest.mark.parametrize("claim", ["empty", "malformed", "dangling_symlink"])
+def test_execution_claim_conflicts_with_negative_evidence(tmp_path, document, negative, claim):
+    store = stages.StageStore(tmp_path / "bridge")
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    hooks = store.publication_hooks(stage)
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    stage = store.get(stage["stage_id"])
+    path = (store.root / "jobs" / f"{job_id}.cancelled" if negative == "cancelled"
+            else store.root / "results" / f"{job_id}.json")
+    path.parent.mkdir(exist_ok=True)
+    stages.write_evidence(path, {"id": job_id, "ok": False, "never_ran": True})
+    executing = store.evidence_path(stage["stage_id"], stage["operation_id"], "executing")
+    if claim == "dangling_symlink":
+        executing.symlink_to(executing.parent / "absent-claim")
+    else:
+        executing.write_text("" if claim == "empty" else "{")
+
+    assert store.observe(stage).state == "unresolved"
+
+
+@pytest.mark.parametrize("completed", ["terminal", "quiescent"])
+def test_execution_claim_allows_completed_evidence(tmp_path, document, completed):
+    store = stages.StageStore(tmp_path / "bridge")
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    hooks = store.publication_hooks(stage)
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    stage = store.get(stage["stage_id"])
+    store.evidence_path(stage["stage_id"], stage["operation_id"], "executing").touch()
+    if completed == "terminal":
+        stages.write_evidence(store.evidence_path(stage["stage_id"], stage["operation_id"], "terminal"),
+                              {**stages.evidence_identity(stage), "outcome": {"status": "not_staged"}})
+    else:
+        path = store.root / "results" / f"{job_id}.json"
+        path.parent.mkdir()
+        stages.write_evidence(path, {"id": job_id, "ok": False})
+    assert store.observe(stage).state == completed
+
+
 @pytest.mark.parametrize("publish_after", [1, 2])
 def test_concurrent_receipt_publication_preserves_terminal_outcome_and_ownership(
         tmp_path, document, monkeypatch, publish_after):

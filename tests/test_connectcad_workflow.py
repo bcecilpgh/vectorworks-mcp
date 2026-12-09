@@ -341,6 +341,98 @@ def test_settlement_reread_conflict_preserves_evidence_and_reports_unresolved(
     assert real_observe(rig.store, current).state == "unresolved"
 
 
+@pytest.mark.parametrize("negative", ["cancelled", "raw"])
+@pytest.mark.parametrize("timing", ["existing", "before_settlement"])
+def test_negative_reconciliation_retains_binding_when_execution_claim_exists(
+        rig, historical_receipt, monkeypatch, negative, timing):
+    bound = historical_receipt("stage", "ready")
+    for kind in ("owned", "terminal"):
+        rig.store.evidence_path(bound["stage_id"], bound["operation_id"], kind).unlink()
+    path = (rig.bridge.jobs / (bound["job_id"] + ".cancelled") if negative == "cancelled"
+            else rig.store.root / "results" / (bound["job_id"] + ".json"))
+    path.parent.mkdir(exist_ok=True)
+    write_evidence(path, {"id": bound["job_id"], "ok": False, "never_ran": True})
+    queued = rig.bridge.jobs / (bound["job_id"] + ".running")
+    queued.parent.mkdir(exist_ok=True)
+    queued.write_text("retained running job")
+    executing = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "executing")
+    real_observe = StageStore.observe
+    observations = []
+
+    def claim_after_observation(store, stage):
+        evidence = real_observe(store, stage)
+        observations.append(evidence)
+        if len(observations) == 2:
+            assert evidence.state == "never_ran"
+            executing.touch()
+        return evidence
+
+    if timing == "existing":
+        executing.touch()
+    else:
+        monkeypatch.setattr(StageStore, "observe", claim_after_observation)
+    result = rig.action(bound["stage_id"], "cleanup")
+    assert result["status"] == "unresolved"
+    assert "evidence" in result["error"]
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert path.exists() and queued.read_text() == "retained running job"
+    assert executing.read_bytes() == b""
+    assert real_observe(rig.store, bound).state == "unresolved"
+    assert rig.calls == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("damage", ["missing", "invalid_names"])
+def test_ready_reconciliation_retries_after_exact_ownership_is_restored(
+        rig, historical_receipt, legacy, damage):
+    saved = {}
+
+    def damage_ownership(stage):
+        path = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
+        saved.update(stage=stage, path=path, receipt=json.loads(path.read_text()))
+        if damage == "missing":
+            path.unlink()
+        else:
+            write_evidence(path, {**saved["receipt"], "worksheet_final_name": "Different worksheet"})
+
+    if legacy:
+        bound = historical_receipt("stage", "ready")
+        damage_ownership(bound)
+        result = rig.action(bound["stage_id"], "cleanup")
+    else:
+        rig.mutate_hook = damage_ownership
+        result = rig.stage("HDMI")
+        bound = saved["stage"]
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+
+    write_evidence(saved["path"], saved["receipt"])
+    calls_before = list(rig.calls)
+    response = rig.action(bound["stage_id"], "authorize")
+    assert response["status"] == ("unresolved" if legacy else "invalid_request")
+    ready = rig.store.get(bound["stage_id"])
+    assert ready["phase"] == "ready"
+    assert ready["worksheet_uuid"] == saved["receipt"]["worksheet_uuid"]
+    assert ready["operation_id"] is None and ready["job_id"] is None and ready["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.calls == calls_before
+    rig.mutate_hook = None
+    cleaned = rig.action(bound["stage_id"], "cleanup")
+    assert cleaned["status"] == ("unresolved" if legacy else "cleaned")
+    if legacy:
+        assert "pinned design layer" in cleaned["error"]
+        assert "signal" not in ready
+        assert rig.calls == calls_before
+    else:
+        assert cleaned["worksheet_uuid"] == ready["worksheet_uuid"]
+        assert cleaned["signal"] == "HDMI"
+        assert rig.store.active(rig.target["path"]) is None
+
+
 def test_unbound_conflict_surfaces_unresolved_at_publication_and_recovery(rig, monkeypatch):
     original = calls.call_result
     job_id = "00000000000000000099-1-000000"

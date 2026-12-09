@@ -53,6 +53,16 @@ single snapshot. The tool is read-only and belongs to the `connectcad` group.
 
 ## Place a library device
 
+Before importing, match the document's schematic grid and layer scale to
+the library symbols. Vectorworks scales symbols and text on import; its
+[setup guidance](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Getting_started_with_ConnectCAD.htm)
+suggests 4 mm at 1:1. Choose settings for the schematic; the template is optional.
+
+For mismatched labels, preserve a disposable copy before adjusting native
+settings. In a measured 1:1 control, setting ConnectCAD Settings' schematic
+grid X/Y to 4 mm and running **Tools > Utilities > Reset All Plug-Ins**
+corrected oversized labels. Re-read connectivity after refreshing the display.
+
 Use a saved ConnectCAD Device symbol that contains its sockets. Vectorworks
 can create that resource with **Save as Symbol** in a Device's Object Info
 palette. Find the exact resource with `vw_list_library`, import it with
