@@ -44,3 +44,15 @@ def test_skill_uses_the_real_mvr_check_names():
     for check in ("no_gdtf", "no_fixture_id", "unpatched", "address_overlap"):
         assert check in mentioned, check
     assert mentioned & set(mvr.NEEDS) <= set(mvr.NEEDS)
+
+
+def test_connectcad_skill_explains_signal_receipts_and_drain_policy():
+    text = (SKILLS / "vectorworks-connectcad" / "SKILL.md").read_text(encoding="utf-8")
+    for required in ('signal="HDMI"', "Both live", "exactly match", "never changes sockets",
+                     "missing key on a legacy stage", "null, empty or unsupported",
+                     "version `1` and state `invoking`", "authorization includes `signal`",
+                     "cancel on a missing or different value", "original receipt checks",
+                     "upgrading or rolling back", "same bridge home", "older",
+                     "settle all issued bridge jobs", "`cleaned` or `not_staged`",
+                     "Vectorworks 2026 Update 7", "referenced layers", "viewports"):
+        assert required.lower() in text.lower(), required

@@ -129,7 +129,7 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_get_record`, `vw_set_record` | Read/write record fields or plug-in parameters |
 | `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
 | `vw_trace_connectcad_signal` | Trace recorded circuits downstream or upstream from one socket, continuing only through the exact same IO socket |
-| `vw_stage_connectcad_circuit` | Stage a worksheet for one ConnectCAD circuit in a saved drawing |
+| `vw_stage_connectcad_circuit` | Stage one ConnectCAD circuit in a saved drawing with signal `???` (default) or explicit `HDMI` |
 | `vw_connectcad_circuit_stage` | Read stage status, authorize the native picker, verify its result or clean up the owned worksheet |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
 | `vw_list_lighting_devices` | Every Lighting Device: unit, channel, address, purpose, position, type, color, gobo, focus… |
@@ -213,8 +213,11 @@ contain Generic or VideoDA Devices, Sockets, Circuits, and regular geometry.
 The write tools refuse External devices and unclassified plug-in objects
 anywhere in the drawing.
 This workflow supports one unused native Device profile `OUT` socket and one
-unused `IN` socket, both with signal type `???`, on regular devices with
-unambiguous worksheet names. Use `vw_get_connectcad_schematic`
+unused `IN` socket, both with exactly the requested signal: `???` by default,
+or `HDMI` when explicitly requested with `signal="HDMI"`. HDMI has native
+attached-circuit and save/reopen evidence on a disposable control drawing.
+No other signals are admitted, and the tools never change socket signals.
+Use regular devices with unambiguous worksheet names. Use `vw_get_connectcad_schematic`
 to find the Device and socket UUIDs. Set `VWMCP_TOOLS_OFF=connectcad` in the
 server environment and restart the session to hide the entire group.
 
@@ -226,8 +229,10 @@ The native picker still opens through **Run Script** in either trigger mode.
 
 1. Call `vw_stage_connectcad_circuit` with the canonical absolute
    `document_path` and the source and destination Device and socket UUIDs.
-   Keep the returned `stage_id`. An identical pending request returns the
-   existing stage. A different pair in the same drawing returns `stage_busy`.
+   Omit `signal` for `???`, or pass `signal="HDMI"` for HDMI. Keep the returned
+   `stage_id` and reserved `signal`. An identical pending pair and signal
+   returns the existing stage. Another signal for that pair or a different
+   pair in the same drawing returns `stage_busy`.
 2. Generate and retain a fresh UUIDv4 as `attempt_id`. Call
    `vw_connectcad_circuit_stage` with `action="authorize"`, `stage_id`, and that
    ID. An `authorized` response supplies `picker_script`, `picker_receipt`, and
@@ -242,7 +247,10 @@ The native picker still opens through **Run Script** in either trigger mode.
    is `invoking`, and its `launch_id` matches the ID in the
    `<launch_id>.picker.py` filename. Match the receipt's `stage_id`,
    `document.path`, `document.name`, `layer`, `layer_uuid`,
-   `worksheet_name`, and `worksheet_uuid` to the authorization. Cancel if
+   `worksheet_name`, and `worksheet_uuid` to the authorization. If the
+   authorization contains `signal`, the receipt must contain the same value;
+   cancel if it is missing or different. For legacy absent-key stages, retain
+   the original receipt checks. Cancel if
    the receipt is missing, a value differs, or the selection cannot be
    confirmed.
 5. Once the picker is closed and the original attempt can no longer submit,
@@ -270,12 +278,20 @@ invocation lacks a return receipt and the original process may still be
 alive, the stage stays reserved. Cleanup can reconcile interrupted worksheet
 work after quiescence and exact ownership are proven.
 
-Before updating a ConnectCAD preview, finish active stages using the
-original build and bridge home. Close any picker, verify the outcome, and
-complete cleanup. Wait for issued bridge jobs to settle and for every active
-stage to reach `cleaned` or `not_staged` before switching builds. Queued
-jobs and picker scripts keep the drawing checks from the build that
-created them.
+Each new stage persists its immutable requested signal. Only a missing key
+on a legacy stage means `???`; explicit null, empty, or unsupported stored
+values refuse descriptively. Neither current sockets nor worksheet contents
+can change the reservation. Edited socket or worksheet signals refuse launch;
+a new circuit with a different signal cannot verify. Legacy receipt shapes
+remain unchanged, and in-flight attempts must not be regenerated to migrate them.
+
+Before upgrading or rolling back across this HDMI signal amendment, finish
+active stages using the build that generated them and the same bridge home.
+Keep older servers and triggers off that home during recovery. Close every
+picker, reconcile its outcome, and complete cleanup. Wait for all issued bridge
+jobs to settle and for every active stage to reach `cleaned` or `not_staged`
+before switching builds. Queued jobs and picker scripts keep the drawing
+checks from the build that created them.
 [Claude configuration](docs/claude-config.md#connectcad-bridge-home)
 
 ## Skills for Claude

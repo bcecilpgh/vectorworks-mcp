@@ -53,22 +53,26 @@ def vw_stage_connectcad_circuit(
     source_socket_uuid: Annotated[str, Field(description="UUID of the unused OUT socket in the source Device profile.")],
     destination_device_uuid: Annotated[str, Field(description="UUID of the native ConnectCAD destination Device.")],
     destination_socket_uuid: Annotated[str, Field(description="UUID of the unused IN socket in the destination Device profile.")],
+    signal: Annotated[Literal["???", "HDMI"], Field(description=(
+        "Reserved circuit signal. Both live sockets must exactly match ??? (default) or HDMI; sockets are never changed."
+    ))] = "???",
 ) -> dict:
     """Stage a worksheet for one ConnectCAD circuit between unused OUT and IN sockets on the active design layer.
 
     Requires macOS and Vectorworks 2026 Update 7 in top-level editing context.
-    Both sockets must have signal type ???. Get their Device and socket UUIDs
+    Both sockets must exactly match signal (??? by default, or explicit HDMI).
+    Get their Device and socket UUIDs
     from vw_get_connectcad_schematic. Use a drawing with Generic or VideoDA
     Devices, Sockets, Circuits, and regular geometry. Referenced layers,
     viewports, External devices, and unclassified plug-in objects are refused.
     The worksheet is prepared for a native picker handoff. An identical
-    pending pair returns its existing stage.
+    pending pair and signal returns its existing stage; another signal conflicts.
     Advance the returned stage_id with vw_connectcad_circuit_stage.
     """
     if sys.platform != "darwin":
         raise ToolError("ConnectCAD circuit writes require macOS and Vectorworks 2026 Update 7.")
 
-    from vwmcp.connectcad_stage import StageStore
+    from vwmcp.connectcad_stage import StageError, StageStore
     from vwmcp.connectcad_workflow import stage_circuit
 
     bridge = get_bridge()
@@ -76,7 +80,10 @@ def vw_stage_connectcad_circuit(
         "source": {"device_uuid": source_device_uuid, "socket_uuid": source_socket_uuid},
         "destination": {"device_uuid": destination_device_uuid, "socket_uuid": destination_socket_uuid},
     }
-    return stage_circuit(bridge, StageStore(bridge.root), document_path, pair)
+    try:
+        return stage_circuit(bridge, StageStore(bridge.root), document_path, pair, signal)
+    except StageError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=WRITE)
@@ -103,7 +110,9 @@ def vw_connectcad_circuit_stage(
     Script. Before OK, confirm the exact worksheet_name is selected and the
     version 1 receipt at picker_receipt has state invoking and matches the
     stage, script launch ID, saved drawing, and the layer and worksheet names
-    and UUIDs.
+    and UUIDs. If the authorization contains signal, the receipt must contain
+    that exact signal; cancel on a missing or different value. Legacy stages
+    without the key keep the original receipt checks and ??? signal behavior.
     Keep bridge jobs idle while the picker is open. After dismissal, verify
     with the retained attempt_id and observed outcome. An unobserved outcome
     leaves the attempt reserved. An unchanged, confirmed cancellation can
@@ -114,8 +123,11 @@ def vw_connectcad_circuit_stage(
     if sys.platform != "darwin":
         raise ToolError("ConnectCAD circuit writes require macOS and Vectorworks 2026 Update 7.")
 
-    from vwmcp.connectcad_stage import StageStore
+    from vwmcp.connectcad_stage import StageError, StageStore
     from vwmcp.connectcad_workflow import circuit_stage_action
 
     bridge = get_bridge()
-    return circuit_stage_action(bridge, StageStore(bridge.root), stage_id, action, attempt_id, picker_outcome)
+    try:
+        return circuit_stage_action(bridge, StageStore(bridge.root), stage_id, action, attempt_id, picker_outcome)
+    except StageError as exc:
+        raise ToolError(str(exc)) from exc

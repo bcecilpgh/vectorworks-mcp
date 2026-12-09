@@ -71,12 +71,31 @@ Use one unused OUT-to-IN pair on the same active design layer.
 two Device and socket UUIDs. The tool enforces the supported build, drawing
 scope, and signal pair.
 
+Omit `signal` for `???`, or request `signal="HDMI"` explicitly. Both live
+sockets must exactly match that signal; the tool never changes sockets and
+admits no other signals. HDMI has attached-circuit and save/reopen evidence
+on a disposable control drawing. New stages persist the immutable requested
+signal and return it to the operator. Only a missing key on a legacy stage
+means `???`; explicit null, empty or unsupported stored values refuse.
+The same pending pair and signal returns its existing stage; another signal
+for that pair conflicts. Signal edits to the sockets or worksheet refuse
+launch, and a circuit with a different signal cannot verify.
+
+Writes require macOS Vectorworks 2026 Update 7 (build 879357), a saved drawing
+at the top level, and both Devices on the pinned active design layer. Generic
+and VideoDA Devices are supported. Referenced layers, viewports, External
+devices and unclassified plug-in objects anywhere in the drawing remain
+refused. HDMI does not broaden the real-project write census.
+
 1. Keep the returned stage ID. Generate and retain a fresh UUIDv4 attempt ID,
    then call `vw_connectcad_circuit_stage(action="authorize")`.
 2. Open the exact authorized script through **Tools > Plug-ins > Run Script**.
    Before submitting, match the selected worksheet and the invocation receipt
    to the authorization, including the launch ID, saved path, layer name and
-   UUID, and worksheet name and UUID.
+   UUID, and worksheet name and UUID. Require version `1` and state `invoking`.
+   If the authorization includes `signal`, require the same explicit value
+   in the receipt and cancel on a missing or different value. For legacy
+   absent-key stages, retain the original receipt checks.
 3. After the picker closes, call `verify` with the retained attempt ID and
    the observed outcome. Use `submitted` after OK, `cancelled_before_submit`
    after a confirmed cancellation, and `unobserved` when the outcome is
@@ -85,3 +104,11 @@ scope, and signal pair.
    worksheet. Cleanup preserves the circuit. Use Vectorworks to change or
    remove that circuit after locating it by UUID. `vw_revert_last` addresses
    journaled edits and can reach an earlier edit here.
+
+Before upgrading or rolling back across the HDMI signal amendment, keep the
+build that generated active work and the same bridge home. Keep older
+servers and triggers off that home during recovery. Close every picker,
+reconcile its outcome, settle all issued bridge jobs, and finish each active
+stage as `cleaned` or `not_staged` before switching builds. Legacy receipts
+keep their original identity shape; never regenerate an in-flight attempt
+to migrate it.

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -70,6 +71,9 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
     with zipfile.ZipFile(out) as z:
         names = set(z.namelist())
         manifest = json.loads(z.read("manifest.json"))
+        for skill_name in ("vectorworks-spotlight", "vectorworks-connectcad"):
+            path = f"skills/{skill_name}/SKILL.md"
+            assert z.read(path) == (ROOT / path).read_bytes()
     assert {"manifest.json", "pyproject.toml", "README.md", "LICENSE", "mcpb_main.py",
             "src/vwmcp/server.py", "src/vwmcp/vwlib.py", "src/vwmcp/menu/MCP Run Job.vsm",
             "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py",
@@ -80,6 +84,13 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
     assert not any(n.startswith(("tests/", "docs/", "scripts/", ".github/")) for n in names)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
     assert manifest["version"] == build_mcpb.project_version()
+
+
+def test_wheel_force_includes_connectcad_skill_at_the_public_package_path():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    includes = config["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert includes["skills/vectorworks-connectcad/SKILL.md"] == "vwmcp/skills/vectorworks-connectcad/SKILL.md"
+    assert (ROOT / "skills/vectorworks-connectcad/SKILL.md").is_file()
 
 
 def test_entry_point_runs_the_server_main():
