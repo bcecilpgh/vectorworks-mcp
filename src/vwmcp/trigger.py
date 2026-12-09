@@ -158,6 +158,6 @@ def manual_trigger() -> None:
 
 
 def default_trigger(root: Path) -> Callable[[], None]:
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and os.environ.get("VWMCP_TRIGGER") != "manual":
         return MacTrigger(root)
     return manual_trigger

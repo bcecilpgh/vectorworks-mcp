@@ -333,7 +333,11 @@ def live_pair(saved_document, worksheet_stage, monkeypatch):
     api.GetTypeN.return_value = 86
     api.GetParametricRecord.return_value = "record"
     api.GetName.return_value = "Device"
-    monkeypatch.setattr(vwlib, "all_objects", lambda _criteria: list(names))
+    def visit(callback, _criteria):
+        for h in names:
+            callback(h)
+
+    api.ForEachObject.side_effect = visit
     monkeypatch.setattr(vwlib, "_connectcad_sockets", profiles.__getitem__)
     return api, target, names, profiles
 
@@ -388,8 +392,45 @@ def test_connectcad_verify_rechecks_matching_endpoints_after_import(
     result = vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
     assert result["circuit_uuid"] == "worksheet-id"
     names["second"] = "MovedVDA"
-    with pytest.raises(ValueError, match="endpoint"):
-        vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
+    refused = vwlib.connectcad_workflow_read("verify", target, worksheet_stage)
+    assert refused["read_failure"] == "delta"
+    assert "endpoint" in refused["error"]
+
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: baseline)
+    refused = vwlib.connectcad_workflow_read("verify", target, worksheet_stage)
+    assert refused["read_failure"] == "drift"
+
+
+@pytest.mark.parametrize(("plugin", "device_type", "name"), [
+    ("Device-External", "Generic", "VDA2"),
+    ("Device", "External", "VDA2"),
+    ("Device", "Generic", "VDA2 <EXT>"),
+    ("", "Generic", "VDA2"),
+])
+def test_connectcad_refuses_unclassified_lookup_objects_anywhere_in_the_drawing(
+    worksheet_stage, live_pair, circuit_census, monkeypatch, plugin, device_type, name,
+):
+    api, target, _names, _profiles = live_pair
+    baseline, _current = circuit_census
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: baseline)
+
+    def visit(callback, criteria):
+        for h in ("first", "second"):
+            callback(h)
+        if criteria == "((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)":
+            callback("other")
+
+    api.ForEachObject.side_effect = visit
+    api.GetParametricRecord.side_effect = lambda h: h
+    api.GetName.side_effect = lambda h: plugin if h == "other" else "Device"
+    get_field = api.GetRField.side_effect
+    api.GetRField.side_effect = lambda h, rec, field: (
+        (name if field == "name" else device_type) if h == "other" else get_field(h, rec, field)
+    )
+    result = vwlib.connectcad_workflow_read("inspect_pair", target, worksheet_stage)
+    assert result["read_failure"] == "context"
+    assert "Unclassified" in result["error"]
+    api.CreateWS.assert_not_called()
 
 
 @pytest.fixture

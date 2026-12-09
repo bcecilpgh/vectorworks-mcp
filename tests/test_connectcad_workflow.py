@@ -1,0 +1,337 @@
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from vwmcp import calls, connectcad_workflow as workflow
+from vwmcp.client import Bridge, protected_job_marker
+from vwmcp.connectcad_stage import StageStore, evidence_identity, generation, write_evidence
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    drawing = tmp_path / "Schematic.vwx"
+    drawing.touch()
+    target = {"path": str(drawing), "name": drawing.name}
+    store = StageStore(tmp_path / "bridge")
+    bridge = Bridge(store.root, trigger=lambda: pytest.fail("Unexpected native trigger"))
+    pair = {end: {"device_uuid": str(uuid4()), "socket_uuid": str(uuid4())}
+            for end in ("source", "destination")}
+    layer = "Design Layer-1"
+    socket_name = {"source": "OUT 1", "destination": "IN"}
+    endpoints = {end: dict(value, device=end.title(), socket=socket_name[end]) for end, value in pair.items()}
+    census = {"other-circuit": {"layer": "Other Layer", "fields": {"Number": "C-1"}}}
+    worksheet_uuid = str(uuid4())
+    calls_made = []
+    fixture = SimpleNamespace(
+        target=target, store=store, bridge=bridge, pair=pair, census=census, calls=calls_made,
+        picker="unlaunched", fault=None, circuit=None, mutate_hook=None, read_hook=None,
+    )
+
+    def call_result(used_bridge, name, **job):
+        assert used_bridge is bridge
+        operation = job["operation"]
+        assert "attempt_id" not in job["stage"]
+        assert job["target_document"] == target
+        assert job["document"] == {"name": drawing.name}
+        calls_made.append(operation)
+        result = {"document": target, "layer": layer}
+        if name == "connectcad_workflow_read":
+            if fixture.read_hook is not None:
+                fixture.read_hook(operation)
+            if fixture.fault is not None:
+                return {"value": fixture.fault}
+            if operation == "inspect_pair":
+                result.update(endpoints)
+            elif operation == "authorize":
+                result.update(authorization_census=census)
+            elif operation == "verify":
+                result.update(circuit_uuid=fixture.circuit)
+            elif operation == "inspect_sheet":
+                result.update(worksheet_state="owned", worksheet_uuid=worksheet_uuid)
+            return {"ok": True, "value": result}
+
+        assert name == "connectcad_circuit_job"
+        job_id = f"{len(calls_made):020d}-1-000000"
+        job["before_prepare"](job_id)
+        job["before_publish"](job_id)
+        stage = store.get(job["stage"]["stage_id"])
+        identity = evidence_identity(stage)
+        result.update(worksheet_uuid=worksheet_uuid, worksheet_name=stage["worksheet_name"])
+        if operation == "stage":
+            result.update(status="ready", staging_census=census)
+            owned = dict(identity, worksheet_uuid=worksheet_uuid,
+                         worksheet_name=stage["temporary_worksheet_name"],
+                         worksheet_final_name=stage["worksheet_name"])
+            write_evidence(store.evidence_path(stage["stage_id"], stage["operation_id"], "owned"), owned)
+        else:
+            result.update(status="cleaned")
+        if fixture.mutate_hook is not None:
+            fixture.mutate_hook(stage)
+        write_evidence(store.evidence_path(stage["stage_id"], stage["operation_id"], "terminal"),
+                       dict(identity, outcome=result))
+        return {"ok": True, "value": result}
+
+    def fake_prepare(_store, stage, op, revision):
+        paths = tuple(store.directory / stage / f"{op}.{extension}" for extension in ("py", "receipt"))
+        assert store.get(stage)["revision"] + 1 == revision
+        return paths
+
+    def stage():
+        return workflow.stage_circuit(bridge, StageStore(store.root), str(drawing), pair)
+
+    def action(stage_id, verb, token=None, outcome="unobserved"):
+        return workflow.circuit_stage_action(bridge, StageStore(store.root), stage_id, verb, token, outcome)
+
+    monkeypatch.setattr(calls, "call_result", call_result)
+    monkeypatch.setitem(sys.modules, "vwmcp.connectcad_native", SimpleNamespace(
+        prepare_picker_script=fake_prepare, picker_evidence=lambda _store, _stage: fixture.picker,
+    ))
+    fixture.stage = stage
+    fixture.action = action
+    return fixture
+
+
+def test_stage_rejects_relative_path_before_bridge_or_reservation(rig):
+    with pytest.raises(workflow.StageError, match="full path"):
+        workflow.stage_circuit(rig.bridge, rig.store, "Schematic.vwx", rig.pair)
+    assert rig.calls == []
+    assert not rig.store.root.exists()
+
+
+def test_full_workflow_across_store_reopens_and_replay(rig):
+    ready = rig.stage()
+    assert ready["status"] == "ready"
+    stage_id = ready["stage_id"]
+    assert rig.store.get(stage_id)["staging_census"] == rig.census
+    assert rig.stage() == ready
+    assert rig.calls == ["identify", "inspect_pair", "stage"]
+    token = str(uuid4())
+    authorization = rig.action(stage_id, "authorize", token)
+    assert authorization["status"] == "authorized"
+    assert authorization["attempt_id"] == token
+    assert authorization["picker_script"].endswith(".py")
+    for view in (rig.action(stage_id, "authorize", token), rig.action(stage_id, "status"), rig.stage()):
+        assert view["status"] == "authorized"
+        assert {"attempt_id", "picker_script", "picker_receipt"}.isdisjoint(view)
+    assert rig.action(stage_id, "cleanup")["status"] == "authorized"
+
+    rig.picker = "returned"
+    rig.circuit = str(uuid4())
+    verified = rig.action(stage_id, "verify", token, "submitted")
+    assert verified["status"] == "verified"
+    assert verified["circuit_uuid"] == rig.circuit
+    assert rig.action(stage_id, "status")["status"] == "verified_receipt"
+    assert rig.action(stage_id, "verify", token)["status"] == "verified"
+    assert rig.action(stage_id, "verify", token, "cancelled_before_submit")["status"] == "invalid_request"
+    rig.fault = {"read_failure": "delta", "error": "The verified circuit is missing"}
+    assert rig.action(stage_id, "verify", token)["status"] == "drift"
+    rig.fault = None
+    assert rig.action(stage_id, "cleanup")["status"] == "cleaned"
+    new = rig.stage()
+    assert new["stage_id"] != stage_id
+    before = len(rig.calls)
+    assert rig.action(stage_id, "cleanup")["status"] == "cleaned"
+    assert len(rig.calls) == before
+
+
+@pytest.mark.parametrize(("evidence", "outcome", "expected"), [
+    ("unlaunched", "submitted", "invalid_request"),
+    ("unlaunched", "cancelled_before_submit", "retry_ready"),
+    ("invoking", "cancelled_before_submit", "unresolved"),
+    ("unresolved", "submitted", "unresolved"),
+    ("refused", "cancelled_before_submit", "retry_ready"),
+    ("returned", "submitted", "unresolved"),
+    ("returned", "cancelled_before_submit", "retry_ready"),
+    ("orphaned", "cancelled_before_submit", "retry_ready"),
+])
+def test_exact_native_evidence_and_closure_controls_admission(rig, evidence, outcome, expected):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    rig.picker = evidence
+    old_calls = len(rig.calls)
+    answer = rig.action(stage_id, "verify", token, outcome)
+    assert answer["status"] == expected
+    if evidence in ("unlaunched", "invoking", "unresolved") and expected != "retry_ready":
+        assert len(rig.calls) == old_calls
+        assert rig.store.get(stage_id)["picker_outcome"] is None
+    if expected == "retry_ready":
+        assert rig.store.get(stage_id)["staging_census"] == rig.census
+        assert rig.action(stage_id, "authorize", token)["status"] == "stage_busy"
+    elif outcome == "submitted" and evidence == "returned":
+        assert rig.action(stage_id, "verify", token, "cancelled_before_submit")["status"] == "invalid_request"
+
+
+def test_orphaned_native_import_reconciles_only_the_exact_attempt(rig):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    rig.picker = "orphaned"
+    rig.circuit = str(uuid4())
+    assert rig.action(stage_id, "verify", str(uuid4()), "submitted")["status"] == "invalid_request"
+    assert rig.action(stage_id, "verify", token)["status"] == "unresolved"
+    assert rig.action(stage_id, "verify", token, "submitted")["circuit_uuid"] == rig.circuit
+
+
+def test_recorded_orphaned_outcome_survives_a_failed_first_read(rig):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    rig.picker = "orphaned"
+    rig.fault = {"read_failure": "context", "error": "The active drawing changed"}
+    assert rig.action(stage_id, "verify", token, "submitted")["status"] == "unresolved"
+    assert rig.store.get(stage_id)["picker_outcome"] == "submitted"
+
+    rig.fault = None
+    rig.picker = "invoking"
+    rig.circuit = str(uuid4())
+    assert rig.action(stage_id, "verify", token)["circuit_uuid"] == rig.circuit
+
+
+def test_stale_verify_never_withdraws_a_later_cleanup_job(rig):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    rig.picker = "returned"
+    rig.circuit = str(uuid4())
+    assert rig.action(stage_id, "verify", token, "submitted")["status"] == "verified"
+    verified = rig.store.get(stage_id)
+    cleaning = rig.store.transition(stage_id, generation(verified), {
+        "phase": "cleaning", "operation_id": uuid4().hex, "verb": "cleanup",
+        "previous_phase": "verified",
+    })
+    job_id = "00000000000000000099-1-000000"
+    hooks = rig.store.publication_hooks(cleaning)
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    path = rig.bridge.jobs / f"{job_id}.json"
+    path.parent.mkdir(exist_ok=True)
+    write_evidence(path, {"id": job_id})
+    bound = rig.store.get(stage_id)
+
+    assert rig.action(stage_id, "verify", str(uuid4()))["status"] == "pending_result"
+    assert rig.store.get(stage_id) == bound
+    assert path.is_file()
+    assert protected_job_marker(rig.store.root, job_id).is_file()
+
+
+def test_held_launch_lock_blocks_verification_during_picker(rig):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    stage = rig.store.get(stage_id)
+    old_calls = len(rig.calls)
+    with rig.store.operation_lock(stage["operation_id"]):
+        response = rig.action(stage_id, "verify", token, "cancelled_before_submit")
+    assert response["status"] == "pending_result"
+    assert len(rig.calls) == old_calls
+    assert rig.store.get(stage_id)["picker_outcome"] is None
+
+
+def test_interrupted_unissued_authorization_recovers_with_its_token(rig):
+    stage_id = rig.stage()["stage_id"]
+    ready = rig.store.get(stage_id)
+    token = str(uuid4())
+    rig.store.transition(stage_id, generation(ready), {
+        "phase": "authorizing", "operation_id": uuid4().hex, "attempt_id": token,
+    })
+    assert rig.action(stage_id, "verify", token, "submitted")["status"] == "invalid_request"
+    assert rig.action(stage_id, "verify", token, "cancelled_before_submit")["status"] == "retry_ready"
+    assert rig.store.get(stage_id)["staging_census"] == rig.census
+
+
+def test_unowned_error_holds_stage_but_proven_owned_incomplete_can_cleanup(rig):
+    def fail_after_ownership(stage):
+        raw = rig.store.root / "results" / (stage["job_id"] + ".json")
+        raw.parent.mkdir(exist_ok=True)
+        write_evidence(raw, {"id": stage["job_id"], "ok": False, "error": "Interrupted after ownership"})
+        raise calls.VWError("Interrupted after ownership")
+
+    rig.mutate_hook = fail_after_ownership
+    unfinished = rig.stage()
+    assert unfinished["status"] == "unresolved"
+    assert unfinished["worksheet_uuid"]
+    before = len(rig.calls)
+    assert rig.action(unfinished["stage_id"], "status")["status"] == "unresolved"
+    assert len(rig.calls) == before
+    rig.mutate_hook = None
+    assert rig.action(unfinished["stage_id"], "cleanup")["status"] == "cleaned"
+    assert rig.calls[-2:] == ["inspect_sheet", "cleanup"]
+
+
+@pytest.mark.parametrize("after_binding", [False, True])
+def test_bridge_filesystem_failure_recovers_at_the_publication_boundary(rig, monkeypatch, after_binding):
+    run = calls.call_result
+    job_id = "00000000000000000099-1-000000"
+    job_path = rig.bridge.jobs / f"{job_id}.json"
+
+    def fail_to_publish(bridge, name, **job):
+        if name != "connectcad_circuit_job":
+            return run(bridge, name, **job)
+        if after_binding:
+            job["before_prepare"](job_id)
+            job["before_publish"](job_id)
+            job_path.parent.mkdir(exist_ok=True)
+            write_evidence(job_path, {"id": job_id})
+        raise OSError("Queue storage failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(calls, "call_result", fail_to_publish)
+        interrupted = rig.stage()
+    assert interrupted["error"] == "Queue storage failed"
+    if after_binding:
+        assert interrupted["status"] == "unresolved"
+        assert job_path.is_file()
+        assert rig.store.active(rig.target["path"])["job_id"] == job_id
+        assert rig.action(interrupted["stage_id"], "cleanup")["status"] == "not_staged"
+        assert not job_path.exists()
+    else:
+        assert interrupted["status"] == "not_staged"
+    assert rig.store.active(rig.target["path"]) is None
+    assert rig.stage()["status"] == "ready"
+
+
+def test_verified_readback_survives_cleanup_that_never_ran(rig):
+    stage_id = rig.stage()["stage_id"]
+    token = str(uuid4())
+    rig.action(stage_id, "authorize", token)
+    rig.picker = "returned"
+    rig.circuit = str(uuid4())
+    assert rig.action(stage_id, "verify", token, "submitted")["circuit_uuid"] == rig.circuit
+
+    def never_ran(stage):
+        raw = rig.store.root / "results" / (stage["job_id"] + ".json")
+        raw.parent.mkdir(exist_ok=True)
+        write_evidence(raw, {"id": stage["job_id"], "ok": False, "never_ran": True})
+        raise calls.VWError("Cleanup did not run")
+
+    rig.mutate_hook = never_ran
+    assert rig.action(stage_id, "cleanup")["status"] == "verified_receipt"
+    assert rig.store.get(stage_id)["operation_id"] is None
+    assert rig.action(stage_id, "verify", token)["circuit_uuid"] == rig.circuit
+
+
+def test_duplicate_while_publisher_waits_uses_durable_stage_without_new_jobs(rig):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pause(stage):
+        entered.set()
+        assert release.wait(5)
+
+    rig.mutate_hook = pause
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sender = pool.submit(rig.stage)
+        assert entered.wait(5)
+        try:
+            duplicate = pool.submit(rig.stage).result(timeout=3)
+            assert duplicate["status"] == "pending_result"
+            assert rig.calls == ["identify", "inspect_pair", "stage"]
+            assert rig.action(duplicate["stage_id"], "status") == duplicate
+        finally:
+            release.set()
+        assert sender.result(timeout=3)["stage_id"] == duplicate["stage_id"]

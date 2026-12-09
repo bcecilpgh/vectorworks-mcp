@@ -5,9 +5,8 @@ import os
 import subprocess
 import sys
 import zipfile
+from collections import Counter
 from pathlib import Path
-
-import pytest
 
 from vwmcp.app import mcp
 from vwmcp.tools import drawing, generic, spotlight  # noqa: F401
@@ -30,16 +29,21 @@ def test_manifest_matches_pyproject_and_spec():
     assert m["server"]["mcp_config"]["command"] == "uv"
     assert "${__dirname}" in m["server"]["mcp_config"]["args"]
     assert m["server"]["mcp_config"]["env"]["VWMCP_VW_VERSION"] == "${user_config.vw_version}"
+    assert m["server"]["mcp_config"]["env"]["VWMCP_TRIGGER"] == "${user_config.trigger_mode}"
     assert m["user_config"]["vw_version"]["default"] == "2026"
+    assert m["user_config"]["trigger_mode"]["default"] == "automatic"
     assert m["compatibility"]["platforms"] == ["darwin"]
+    assert "journaled edits" in m["long_description"]
+    assert "vw_connectcad_circuit_stage with action=cleanup" in m["long_description"]
     for key in ("description", "author", "license", "repository"):
         assert key in m
 
 
-def test_manifest_lists_every_registered_tool():
-    names = {t["name"] for t in build_mcpb.manifest()["tools"]}
-    assert names == {t.name for t in mcp._tool_manager.list_tools()}
-    for t in build_mcpb.manifest()["tools"]:
+def test_manifest_lists_every_registered_tool_once():
+    tools = build_mcpb.manifest()["tools"]
+    names = Counter(t["name"] for t in tools)
+    assert names == {t.name: 1 for t in mcp._tool_manager.list_tools()}
+    for t in tools:
         assert t["description"] and len(t["description"]) < 300
 
 
@@ -53,7 +57,10 @@ def test_standalone_manifest_lists_connectcad():
         env=env,
         text=True,
     )
-    assert "vw_get_connectcad_schematic" in {tool["name"] for tool in json.loads(output)["tools"]}
+    names = Counter(tool["name"] for tool in json.loads(output)["tools"])
+    assert names["vw_get_connectcad_schematic"] == 1
+    assert names["vw_stage_connectcad_circuit"] == 1
+    assert names["vw_connectcad_circuit_stage"] == 1
 
 
 def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
@@ -64,7 +71,9 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
         manifest = json.loads(z.read("manifest.json"))
     assert {"manifest.json", "pyproject.toml", "README.md", "LICENSE", "mcpb_main.py",
             "src/vwmcp/server.py", "src/vwmcp/vwlib.py", "src/vwmcp/menu/MCP Run Job.vsm",
-            "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py"} <= names
+            "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py",
+            "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_workflow.py",
+            "src/vwmcp/connectcad_native.py", "src/vwmcp/connectcad_native_job.py"} <= names
     assert not any(n.startswith(("tests/", "docs/", "scripts/", ".github/")) for n in names)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
     assert manifest["version"] == build_mcpb.project_version()

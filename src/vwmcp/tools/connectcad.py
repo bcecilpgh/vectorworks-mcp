@@ -1,6 +1,12 @@
-"""Read-only ConnectCAD schematic tools."""
+"""ConnectCAD schematic inventory and worksheet circuit tools."""
 
-from vwmcp.app import READ, mcp, vw
+import sys
+from typing import Annotated, Literal
+
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
+
+from vwmcp.app import READ, WRITE, get_bridge, mcp, vw
 
 
 @mcp.tool(annotations=READ)
@@ -13,3 +19,77 @@ def vw_get_connectcad_schematic() -> dict:
     referenced layers, symbol definitions, viewport contents, and nested adapters.
     """
     return vw("get_connectcad_schematic")
+
+
+@mcp.tool(annotations=WRITE)
+def vw_stage_connectcad_circuit(
+    document_path: Annotated[str, Field(description="Absolute canonical path of the active, saved .vwx drawing.")],
+    source_device_uuid: Annotated[str, Field(description="UUID of the native ConnectCAD source Device.")],
+    source_socket_uuid: Annotated[str, Field(description="UUID of the unused OUT socket in the source Device profile.")],
+    destination_device_uuid: Annotated[str, Field(description="UUID of the native ConnectCAD destination Device.")],
+    destination_socket_uuid: Annotated[str, Field(description="UUID of the unused IN socket in the destination Device profile.")],
+) -> dict:
+    """Stage a worksheet for one ConnectCAD circuit between unused OUT and IN sockets on the active design layer.
+
+    Requires macOS and Vectorworks 2026 Update 7 in top-level editing context.
+    Both sockets must have signal type ???. Get their Device and socket UUIDs
+    from vw_get_connectcad_schematic. Use a drawing with Generic or VideoDA
+    Devices, Sockets, Circuits, and regular geometry. Referenced layers,
+    viewports, External devices, and unclassified plug-in objects are refused.
+    The worksheet is prepared for a native picker handoff. An identical
+    pending pair returns its existing stage.
+    Advance the returned stage_id with vw_connectcad_circuit_stage.
+    """
+    if sys.platform != "darwin":
+        raise ToolError("ConnectCAD circuit writes require macOS and Vectorworks 2026 Update 7.")
+
+    from vwmcp.connectcad_stage import StageStore
+    from vwmcp.connectcad_workflow import stage_circuit
+
+    bridge = get_bridge()
+    pair = {
+        "source": {"device_uuid": source_device_uuid, "socket_uuid": source_socket_uuid},
+        "destination": {"device_uuid": destination_device_uuid, "socket_uuid": destination_socket_uuid},
+    }
+    return stage_circuit(bridge, StageStore(bridge.root), document_path, pair)
+
+
+@mcp.tool(annotations=WRITE)
+def vw_connectcad_circuit_stage(
+    stage_id: Annotated[str, Field(description="Stage identifier returned by vw_stage_connectcad_circuit.")],
+    action: Annotated[Literal["status", "authorize", "verify", "cleanup"], Field(description=(
+        "Read stage status, authorize one native picker attempt, verify its result, or remove the owned worksheet."
+    ))],
+    attempt_id: Annotated[str | None, Field(description=(
+        "For authorize, generate and retain a fresh UUIDv4 before calling. For verify, supply that exact ID, "
+        "including when the authorization reply was lost. Omit for status and cleanup."
+    ))] = None,
+    picker_outcome: Annotated[Literal["unobserved", "cancelled_before_submit", "submitted"], Field(description=(
+        "For verify, report submitted only after clicking OK and confirming closure. Report cancelled_before_submit "
+        "only when the picker never launched or closed without clicking OK and the old attempt cannot submit. "
+        "Use unobserved when closure or the outcome is uncertain."
+    ))] = "unobserved",
+) -> dict:
+    """Check, authorize, verify, or clean up a staged ConnectCAD circuit worksheet and its native picker attempt.
+
+    Status is a local observation. Only a successful authorization gives
+    picker permission. Keep exclusive control of Vectorworks through picker
+    dismissal. Open the returned picker_script in Tools > Plug-ins > Run
+    Script. Before OK, confirm the exact worksheet_name is selected and the
+    version 1 receipt at picker_receipt has state invoking and matches the
+    stage, script launch ID, saved drawing, layer, and worksheet name and UUID.
+    Keep bridge jobs idle while the picker is open. After dismissal, verify
+    with the retained attempt_id and observed outcome. An unobserved outcome
+    leaves the attempt reserved. An unchanged, confirmed cancellation can
+    return retry_ready. A verified_receipt is historical. A verify replay
+    rechecks the drawing and can report drift. Use cleanup separately to
+    remove the owned worksheet outside the vw_revert_last journal.
+    """
+    if sys.platform != "darwin":
+        raise ToolError("ConnectCAD circuit writes require macOS and Vectorworks 2026 Update 7.")
+
+    from vwmcp.connectcad_stage import StageStore
+    from vwmcp.connectcad_workflow import circuit_stage_action
+
+    bridge = get_bridge()
+    return circuit_stage_action(bridge, StageStore(bridge.root), stage_id, action, attempt_id, picker_outcome)

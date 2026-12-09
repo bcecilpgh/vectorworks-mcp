@@ -67,13 +67,16 @@ def manifest() -> dict:
         "display_name": "Vectorworks (Spotlight)",
         "version": project_version(),
         "description": "Lets Claude read and edit the open Vectorworks document: lighting devices, "
-                       "positions, truss, stage decks, hookups, MVR pre-flight, screenshots.",
+                       "positions, truss, stage decks, hookups, ConnectCAD schematics, and more.",
         "long_description": (
             "Mac-native MCP server for Vectorworks Spotlight (2026 and 2027). After installing, "
             "ask Claude to \"check the Vectorworks MCP setup\": it installs the small bridge into your "
             "Vectorworks Plug-ins folder. Then drag the 'MCP Run Job' command into a menu once "
             "(Tools > Workspaces > Edit Current Workspace > Menus) and restart Vectorworks. "
-            "Every edit Claude makes can be reverted one call at a time."
+            "Use vw_revert_last to undo journaled edits one call at a time. "
+            "On macOS Vectorworks 2026 Update 7, ConnectCAD circuit staging supports one socket pair "
+            "and uses separate receipts. Use vw_connectcad_circuit_stage with action=cleanup "
+            "to remove its worksheet."
         ),
         "author": {"name": "giorgiomoroder", "url": "https://github.com/giorgiomoroder"},
         "repository": {"type": "git", "url": "https://github.com/giorgiomoroder/vectorworks-mcp"},
@@ -81,7 +84,7 @@ def manifest() -> dict:
         "documentation": "https://github.com/giorgiomoroder/vectorworks-mcp#readme",
         "support": "https://github.com/giorgiomoroder/vectorworks-mcp/issues",
         "license": "MIT",
-        "keywords": ["vectorworks", "spotlight", "lighting", "cad", "stage", "mvr"],
+        "keywords": ["vectorworks", "spotlight", "connectcad", "lighting", "cad", "stage", "mvr"],
         "server": {
             "type": "uv",
             "entry_point": "mcpb_main.py",
@@ -91,6 +94,7 @@ def manifest() -> dict:
                 "env": {
                     "VWMCP_VW_VERSION": "${user_config.vw_version}",
                     "VWMCP_HOME": "${HOME}/.vwmcp",
+                    "VWMCP_TRIGGER": "${user_config.trigger_mode}",
                 },
             },
         },
@@ -101,6 +105,14 @@ def manifest() -> dict:
                 "description": "The year of the Vectorworks you want Claude to work in, e.g. 2026 or 2027. "
                                "One extension talks to one version.",
                 "default": "2026",
+                "required": True,
+            },
+            "trigger_mode": {
+                "type": "string",
+                "title": "Vectorworks job trigger",
+                "description": "Use automatic to trigger bridge jobs with Apple Events. Use manual "
+                               "to trigger each queued job from Tools > MCP Run Job in Vectorworks.",
+                "default": "automatic",
                 "required": True,
             },
         },

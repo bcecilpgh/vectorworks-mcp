@@ -1,6 +1,7 @@
 import pytest
 
 from vwmcp.client import TriggerError
+from vwmcp import trigger
 from vwmcp.trigger import MacTrigger, parse_etime
 
 
@@ -48,6 +49,17 @@ def test_sends_menu_command_via_vectorscript_file(root):
     assert 'tell application "Vectorworks 2026" to run VectorScript' in joined
     vss = (root / "trigger.vss").read_text()
     assert "DoMenuTextByName('MCP Run Job', 0)" in vss
+
+
+def test_mac_manual_trigger_keeps_the_job_for_the_native_menu(root, monkeypatch):
+    monkeypatch.setattr(trigger.sys, "platform", "darwin")
+    monkeypatch.delenv("VWMCP_TRIGGER", raising=False)
+    assert isinstance(trigger.default_trigger(root), MacTrigger)
+    monkeypatch.setenv("VWMCP_TRIGGER", "manual")
+    manually = trigger.default_trigger(root)
+    assert manually is trigger.manual_trigger
+    manually()
+    assert not (root / "trigger.vss").exists()
 
 
 def test_will_not_stack_events_while_previous_is_stuck(root):

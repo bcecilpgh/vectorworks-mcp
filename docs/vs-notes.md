@@ -1142,3 +1142,27 @@ reverted; both censuses ended at their baselines.
   unclaimed. Its AppleScript process remained pending and returned no
   diagnostic before termination. The in-app Tools > MCP Run Job
   command continued to claim guarded reads.
+
+### Public ConnectCAD workflow (live on macOS 31.7.0 build 879357)
+
+- The stdio MCP tool staged one worksheet on a saved scratch drawing.
+  Repeating the same stage after the client lost its first reply returned
+  the existing stage. A separate MCP session authorized the native script.
+  Its invocation receipt was readable while the picker was open and
+  matched the saved drawing, active layer, and exact worksheet.
+- Selecting that worksheet created one attached circuit from
+  `VDA2 / OUT 1` to `VDA1 / IN`. The verify tool checked that every original
+  circuit record matched the authorization census. A separate MCP server
+  replayed verification and returned the same circuit UUID.
+- The cleanup tool removed the exact worksheet. Saving, closing, and
+  reopening the drawing preserved the original circuit and the added
+  circuit with its verified UUID. The worksheet UUID and resource name
+  were both absent. This run used `VWMCP_TRIGGER=manual` and the in-app
+  Tools > MCP Run Job command.
+- An independent scratch control admitted the ordinary VDA pair, then
+  refused a native `Device-External` created by Vectorworks. A hidden
+  second design layer held a Device whose recorded name was set to
+  `VDA2`, `vda2`, and ` VDA2 ` in separate checks. The expanded scan
+  found it and the guard refused all three. A grouped Device with a
+  `vda2` name also blocked staging. These controls did not invoke the
+  native picker. The circuit census still contained the original circuit.

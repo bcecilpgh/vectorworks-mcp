@@ -21,10 +21,10 @@ a screenshot, and run any Vectorworks Python when you need more.
   paperwork. Validated on a real 216-device plot.
 - **Safe edits.** Bulk edits are validated before anything changes, address
   edits are re-read and report what Spotlight overrode, and `vw_revert_last`
-  undoes exactly the last thing Claude did.
+  undoes the last journaled edit.
 - **Sees its work.** `vw_screenshot` returns the document window as an image,
   so Claude can check what it drew, or show you which dialog is in the way.
-- **Runs where Vectorworks allows writes.** Every call runs through a menu
+- **Runs where Vectorworks allows writes.** Bridge jobs run through a menu
   command on Vectorworks' main thread, the only context we found that doesn't
   crash on writes. Vectorworks stays usable between calls.
 
@@ -128,6 +128,8 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_find_objects` | Find by class, layer, type, plug-in, record field value, name |
 | `vw_get_record`, `vw_set_record` | Read/write record fields or plug-in parameters |
 | `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
+| `vw_stage_connectcad_circuit` | Stage a worksheet for one ConnectCAD circuit in a saved drawing |
+| `vw_connectcad_circuit_stage` | Read stage status, authorize the native picker, verify its result or clean up the owned worksheet |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
 | `vw_list_lighting_devices` | Every Lighting Device: unit, channel, address, purpose, position, type, color, gobo, focus… |
 | `vw_set_lighting_device_fields` | Bulk edit by position + unit number, channel, or uuid |
@@ -162,13 +164,81 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_render_layers` | Picture of any design layers drawn from their real geometry (optionally a zoomed area), independent of the screen; no Screen Recording needed |
 | `vw_duplicate_layer` | Copy a design layer with its objects next to the original (same scale, visibility as the source by default); can return the uuid mapping; revertible |
 | `vw_set_vertices` | Replace the vertices of a polygon or polyline, with read-back check and area before/after; revertible |
-| `vw_revert_last` | Undo exactly the last Claude edit in this drawing (repeatable), including objects a `vw_exec_python` call created |
+| `vw_revert_last` | Undo the last journaled edit in this drawing (repeatable), including objects a `vw_exec_python` call created |
 | `vw_exec_python` | Run any Vectorworks Python (`vs.*`), given as code or as a script file path, and get stdout, value, traceback; records created objects for revert; optional timeout |
 | `vw_lint` | Check Python for Vectorworks without running it: syntax, wrong `vs.*` argument counts, deprecated calls, and functions a published safety sweep found to crash or hang Vectorworks or to open a dialog. `vw_exec_python` runs this check first |
 | `vw_screenshot` | The document window as an image (plus window geometry and any dialog or open menu in front); works even while a dialog blocks the bridge; `mapping=True` adds the pixel-to-drawing-coordinates mapping |
 | `vw_point_to_world` | Drawing x, y of a pixel in the last mapped screenshot (Top/Plan), no job |
 | `vw_doctor` | Setup check from inside Claude: bridge, menu command file, Claude configs, process, stale files, log; `fix=True` reinstalls a missing bridge |
 | `vw_vs_lookup` | Search the `vs.*` API of *your* Vectorworks, with signatures |
+
+## Create one ConnectCAD circuit
+
+Circuit placement requires macOS Vectorworks 2026 Update 7 (31.7.0, build
+879357). Open a saved `.vwx` drawing at the top level and activate the design
+layer containing both devices. Drawings with referenced layers or viewports are
+outside the supported write scope. For this first release, the drawing can
+contain Generic or VideoDA Devices, Sockets, Circuits, and regular geometry.
+The write tools refuse External devices and unclassified plug-in objects
+anywhere in the drawing.
+This workflow supports one unused native Device profile `OUT` socket and one
+unused `IN` socket, both with signal type `???`, on regular devices with
+unambiguous worksheet names. Use `vw_get_connectcad_schematic`
+to find the Device and socket UUIDs. Set `VWMCP_TOOLS_OFF=connectcad` in the
+server environment and restart the session to hide the entire group.
+
+If Apple Events cannot reach Vectorworks, select `manual` under **Vectorworks
+job trigger** in the extension settings or set `VWMCP_TRIGGER=manual` in a
+stdio configuration. Run **Tools > MCP Run Job** for each queued bridge job
+while the call is waiting. Staging a new worksheet queues up to three jobs.
+The native picker still opens through **Run Script** in either trigger mode.
+
+1. Call `vw_stage_connectcad_circuit` with the canonical absolute
+   `document_path` and the source and destination Device and socket UUIDs.
+   Keep the returned `stage_id`. An identical pending request returns the
+   existing stage. A different pair in the same drawing returns `stage_busy`.
+2. Generate and retain a fresh UUIDv4 as `attempt_id`. Call
+   `vw_connectcad_circuit_stage` with `action="authorize"`, `stage_id`, and that
+   ID. An `authorized` response supplies `picker_script`, `picker_receipt`, and
+   `worksheet_name`. Use `action="status"` to check progress locally.
+3. Keep exclusive control of Vectorworks from launch through dismissal. Use
+   **Tools > Plug-ins > Run Script** to open the exact `picker_script` file.
+   The script checks the drawing, layer, endpoints, worksheet, and original
+   circuit census before opening **Make Connections from List**. Keep bridge
+   jobs idle while the picker is open, including document and layer queries.
+4. Select the exact `worksheet_name`. Before clicking **OK**, read the exact
+   local file at `picker_receipt`. Confirm its `version` is `1`, its `state`
+   is `invoking`, and its `launch_id` matches the ID in the
+   `<launch_id>.picker.py` filename. Match the receipt's `stage_id`,
+   `document.path`, `document.name`, `layer`, `worksheet_name`, and
+   `worksheet_uuid` to the authorization. Cancel if the receipt is missing,
+   a value differs, or the selection cannot be confirmed.
+5. Once the picker is closed and the original attempt can no longer submit,
+   call `action="verify"` with the original `attempt_id`. Use
+   `picker_outcome="submitted"` if the operator clicked **OK**. Use
+   `"cancelled_before_submit"` if the operator confirms **OK** was never
+   clicked, including a script that was never opened. Use `"unobserved"` when
+   the outcome is uncertain, and wait to verify while the picker may still
+   be open. `verified` returns the attached circuit's UUID. Status may later
+   show a historical `verified_receipt`. A verify replay checks the live
+   drawing and can report `drift` after edits or Undo.
+6. Call `action="cleanup"` separately to remove the owned worksheet when the
+   stage allows it. The verified circuit remains in the drawing. Stage
+   operations use their own receipts outside the `vw_revert_last` journal.
+
+If the authorization reply is lost, retain the original `attempt_id` and
+reconcile with `verify`. An unchanged drawing after a confirmed cancellation
+can return `retry_ready`; generate a fresh ID for the next authorization.
+A submitted picker with no circuit, an unobserved outcome, or an unresolved
+mutation keeps the stage reserved. Recover with the original bridge home and
+target drawing. Inspect `status`, establish through the controlling operator
+or trusted independent evidence that the old picker is closed and cannot
+submit, then use the original ID to verify the observed outcome. If the
+invocation lacks a return receipt and the original process may still be
+alive, the stage stays reserved. Cleanup can reconcile interrupted worksheet
+work after quiescence and exact ownership are proven. See the bridge home
+requirements for recovery and rollback.
+[Claude configuration](docs/claude-config.md#connectcad-bridge-home)
 
 ## Skill: recipes for Claude
 
@@ -211,9 +281,10 @@ anywhere except through your Claude app.
 
 - **Undo.** Vectorworks lumps back-to-back Claude edits into a single
   Cmd-Z, so Cmd-Z may undo several of them at once (never your own work).
-  To undo exactly one Claude edit, ask Claude to "undo that" (`vw_revert_last`).
-  This works for all typed edit tools and deletes the objects a raw Python
-  call (`vw_exec_python`) created, even if the script stopped halfway.
+  To undo one journaled edit, use `vw_revert_last`. That also deletes the
+  objects a raw Python call (`vw_exec_python`) created, even if the script
+  stopped halfway. ConnectCAD worksheet removal uses
+  `vw_connectcad_circuit_stage(action="cleanup")`.
   What raw Python changed on existing objects (moves, attributes,
   deletions) can only be undone with Cmd-Z.
 - **Bulk edits are all-or-nothing.** If any device in a bulk edit can't be

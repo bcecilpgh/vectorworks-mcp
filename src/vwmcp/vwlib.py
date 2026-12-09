@@ -295,35 +295,43 @@ _CONNECTCAD_WORKSHEET_HEADER = (
 )
 
 
+class ConnectCADContextError(ValueError):
+    """The active runtime cannot establish the exact drawing context."""
+
+
+class ConnectCADDeltaError(ValueError):
+    """The circuit delta contradicts the reserved operation."""
+
+
 def _connectcad_context(target_document, expected_layer=None):
     import sys
     from pathlib import Path
 
     if sys.platform != "darwin" or tuple(vs.GetVersionEx()) != (31, 7, 0, 1, 879357):
-        raise ValueError("ConnectCAD worksheet operations require the measured macOS build")
+        raise ConnectCADContextError("ConnectCAD worksheet operations require the measured macOS build")
     if vs.GetPref(6756) is not False:
-        raise ValueError("ConnectCAD worksheet operations require top-level editing")
+        raise ConnectCADContextError("ConnectCAD worksheet operations require top-level editing")
 
     name = _str(vs.GetFName())
     path = Path(_str(vs.GetFPathName()))
     if not name or Path(name).name != name or not path.is_absolute():
-        raise ValueError("Open the exact saved drawing")
+        raise ConnectCADContextError("Open the exact saved drawing")
     if target_document.get("name", name) != name:
-        raise ValueError("The active drawing name differs from the pinned name")
+        raise ConnectCADContextError("The active drawing name differs from the pinned name")
     if path.is_dir():
         path = path / name
     if path.name != name or not path.is_file():
-        raise ValueError("Open the exact saved drawing")
+        raise ConnectCADContextError("Open the exact saved drawing")
     path = str(path.resolve(strict=True))
     if path != target_document["path"]:
-        raise ValueError("The active saved drawing path differs from the pinned path")
+        raise ConnectCADContextError("The active saved drawing path differs from the pinned path")
 
     layer = vs.ActLayer()
     if _is_nil(layer) or vs.GetObjectVariableInt(layer, 154) != 1:
-        raise ValueError("An active design layer is required")
+        raise ConnectCADContextError("An active design layer is required")
     layer_name = _str(vs.GetLName(layer))
     if not layer_name or (expected_layer is not None and layer_name != expected_layer):
-        raise ValueError("The active design layer differs from the pinned layer")
+        raise ConnectCADContextError("The active design layer differs from the pinned layer")
     return {"document": {"name": name, "path": path}, "layer": layer_name}
 
 
@@ -332,32 +340,32 @@ def _connectcad_census():
     while not _is_nil(layer):
         referenced, _ = vs.IsLayerReferenced(layer)
         if referenced is not False:
-            raise ValueError("Cannot establish a complete circuit census with a referenced layer")
+            raise ConnectCADContextError("Cannot establish a complete circuit census with a referenced layer")
         layer = vs.NextLayer(layer)
 
     circuits = {}
     for h in all_objects("((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"):
         if vs.GetTypeN(h) == 122:
-            raise ValueError("Cannot establish a complete circuit census with a viewport")
+            raise ConnectCADContextError("Cannot establish a complete circuit census with a viewport")
         if pio_name(h) != "Circuit":
             continue
         uuid = h_uuid(h)
         if (not uuid or uuid in circuits
                 or str(vs.GetObjectByUuid(uuid)) != str(h)):
-            raise ValueError("Cannot establish an exact circuit UUID")
+            raise ConnectCADContextError("Cannot establish an exact circuit UUID")
         layer = _str(vs.GetLName(vs.GetLayer(h)))
         rec = vs.GetParametricRecord(h)
         fields = {}
         for index in range(1, vs.NumFields(rec) + 1):
             field = vs.GetFldName(rec, index)
             if not field or field in fields:
-                raise ValueError("Cannot establish an exact Circuit record")
+                raise ConnectCADContextError("Cannot establish an exact Circuit record")
             value = vs.GetRField(h, "Circuit", field)
             if not isinstance(value, str):
-                raise ValueError("Cannot read the full Circuit record")
+                raise ConnectCADContextError("Cannot read the full Circuit record")
             fields[field] = value
         if not layer or not fields:
-            raise ValueError("Cannot establish the Circuit record or layer")
+            raise ConnectCADContextError("Cannot establish the Circuit record or layer")
         circuits[uuid] = {"layer": layer, "fields": fields}
     return circuits
 
@@ -368,10 +376,21 @@ def _connectcad_lookup_key(name):
 
 def _connectcad_pair(pair):
     devices = []
-    for h in all_objects("((PON='Device') & INOBJECT & INSYMBOL & INVIEWPORT)"):
-        if pio_name(h) != "Device":
-            raise ValueError("Cannot establish the ConnectCAD endpoint lookup scope")
-        devices.append((h, vs.GetRField(h, "Device", "name"), _connectcad_sockets(h)))
+    for h in all_objects("((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"):
+        if vs.GetTypeN(h) != 86:
+            continue
+        plugin = pio_name(h)
+        if plugin in ("Circuit", "Socket"):
+            continue
+        if plugin != "Device":
+            raise ConnectCADContextError("Unclassified plug-in object in ConnectCAD endpoint lookup: %s"
+                                         % (plugin or "<unnamed>"))
+        name = vs.GetRField(h, "Device", "name")
+        device_type = vs.GetRField(h, "Device", "type")
+        if (not isinstance(name, str) or device_type not in ("Generic", "VideoDA")
+                or "<ext>" in _connectcad_lookup_key(name)):
+            raise ConnectCADContextError("Unclassified Device in ConnectCAD endpoint lookup: %s" % name)
+        devices.append((h, name, _connectcad_sockets(h)))
 
     active = str(vs.ActLayer())
     selected = {}
@@ -392,10 +411,8 @@ def _connectcad_pair(pair):
         socket_key = _connectcad_lookup_key(socket["name"])
         same_device_names = sum(_connectcad_lookup_key(other) == key for _, other, _ in devices)
         same_socket_names = sum(_connectcad_lookup_key(other["name"]) == socket_key for other in sockets)
-        device_type = vs.GetRField(h, "Device", "type")
-        if (not key or not socket_key or same_device_names != 1 or same_socket_names != 1
-                or not device_type or "external" in device_type.casefold() or "<ext>" in key):
-            raise ValueError("The %s endpoint name or Device type is ambiguous or unsupported" % end)
+        if not key or not socket_key or same_device_names != 1 or same_socket_names != 1:
+            raise ValueError("The %s endpoint name is ambiguous or unsupported" % end)
         if socket["type"] != direction or socket["signal"] != "???":
             raise ValueError("The %s endpoint must be %s with signal ???" % (end, direction))
         selected[end] = {"device_uuid": device_uuid, "socket_uuid": socket_uuid,
@@ -746,13 +763,23 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
         raise ValueError("This ConnectCAD worksheet operation is unavailable")
 
     census = _connectcad_census()
-    pair = _connectcad_pair(stage["pair"])
+    circuit_uuid = None
+    if operation == "verify":
+        circuit_uuid = _connectcad_verify_delta(stage, stage["authorization_census"], census)
+    try:
+        pair = _connectcad_pair(stage["pair"])
+        if operation != "inspect_pair" and any(pair[end] != stage[end] for end in pair):
+            raise ValueError("A staged endpoint identity or name changed")
+    except ConnectCADContextError:
+        raise
+    except ValueError as exc:
+        if circuit_uuid is not None:
+            raise ConnectCADDeltaError(str(exc)) from exc
+        raise
     result = dict(context, **pair)
     if operation == "inspect_pair":
         _connectcad_require_unused(dict(stage, **pair), census)
         return result
-    if any(pair[end] != stage[end] for end in pair):
-        raise ValueError("A staged endpoint identity or name changed")
     if operation == "authorize":
         baseline = stage.get("authorization_census", stage["staging_census"])
         if census != baseline:
@@ -761,11 +788,22 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
         _connectcad_require_unused(stage, census)
         return dict(result, authorization_census=census,
                     worksheet_name=stage["worksheet_name"], worksheet_uuid=stage["worksheet_uuid"])
-    circuit_uuid = _connectcad_verify_delta(stage, stage["authorization_census"], census)
     if circuit_uuid is None:
         _connectcad_check_worksheet(stage)
         _connectcad_require_unused(stage, census)
     return dict(result, circuit_uuid=circuit_uuid)
+
+
+def connectcad_workflow_read(operation, target_document, stage, receipt_path=None):
+    """Report a structured refusal to the server without masking bridge failures."""
+    try:
+        return connectcad_circuit_job(operation, target_document, stage, receipt_path)
+    except ConnectCADContextError as exc:
+        return {"read_failure": "context", "error": str(exc)}
+    except ConnectCADDeltaError as exc:
+        return {"read_failure": "delta", "error": str(exc)}
+    except ValueError as exc:
+        return {"read_failure": "drift", "error": str(exc)}
 
 
 def _connectcad_worksheet_cells(stage):
@@ -813,21 +851,21 @@ def _connectcad_check_worksheet(stage):
 
 def _connectcad_verify_delta(stage, baseline, current):
     if any(current.get(uuid) != row for uuid, row in baseline.items()):
-        raise ValueError("An original circuit changed or is missing")
+        raise ConnectCADDeltaError("An original circuit changed or is missing")
     added = current.keys() - baseline.keys()
     expected_uuid = stage.get("circuit_uuid")
     if not added:
         if expected_uuid:
-            raise ValueError("The verified circuit is missing")
+            raise ConnectCADDeltaError("The verified circuit is missing")
         return None
     if len(added) != 1:
-        raise ValueError("Expected exactly one new circuit")
+        raise ConnectCADDeltaError("Expected exactly one new circuit")
     uuid, = added
     if expected_uuid and uuid != expected_uuid:
-        raise ValueError("The verified circuit is missing or was replaced")
+        raise ConnectCADDeltaError("The verified circuit is missing or was replaced")
     candidate = current[uuid]
     if candidate["layer"] != stage["layer"]:
-        raise ValueError("The new circuit layer changed")
+        raise ConnectCADDeltaError("The new circuit layer changed")
     expected = {"Number": stage["circuit_number"], "Signal": "???"}
     # Live attached controls have empty internal ID strings and a count of one
     # at each end. Shape-derived controls can carry the same endpoint names.
@@ -841,7 +879,7 @@ def _connectcad_verify_delta(stage, baseline, current):
         })
     for field, value in expected.items():
         if candidate["fields"].get(field) != value:
-            raise ValueError("Circuit record disagrees with stage at %s" % field)
+            raise ConnectCADDeltaError("Circuit record disagrees with stage at %s" % field)
     return uuid
 
 

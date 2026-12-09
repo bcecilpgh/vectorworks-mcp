@@ -37,9 +37,11 @@ before changing anything that touches Vectorworks.
   helper, annotations. `drawing.py` (2026-11-17): libraries, plug-in objects,
   layers/classes, move/delete, view; live-tested the same day (vs-notes
   "Drawing tools").
-- `src/vwmcp/tools/connectcad.py`: read-only schematic inventory (devices,
-  profile sockets, circuits with recorded endpoints). Tool group `connectcad`.
-  Live on Vectorworks 2026 Update 7 (see vs-notes).
+- `src/vwmcp/tools/connectcad.py`: schematic inventory (devices, profile
+  sockets, circuits with recorded endpoints), circuit staging, and stage
+  actions. Tool group `connectcad`. Circuit writes target macOS Vectorworks
+  2026 Update 7. The coordinator uses `connectcad_stage.py` for private stage
+  state and protected job receipts under `VWMCP_HOME`.
 - `src/vwmcp/library.py`: finds library `.vwx` files on disk (app + user folders).
 - `src/vwmcp/mvr.py` (+ `vwlib.mvr_data`): `vw_mvr_check`, MVR export pre-flight;
   pure checks over device rows (2026-11-20, offline). `hookup.py`: `vw_import_hookup`,
@@ -89,8 +91,8 @@ before changing anything that touches Vectorworks.
   flag: document tabs behind the front one are invisible windows named
   `*.vwx`; `open POSIX file` opens or fronts a file, an older file comes
   back as an unsaved `<name>_v2027.vwx` copy); remembers document paths in
-  `VWMCP_HOME/document_paths.json`. Write tools take `document=` and call
-  `app.require_document` first (new write tools should too). Every write
+  `VWMCP_HOME/document_paths.json`. Write tools taking `document=` call
+  `app.require_document` first. Every journaled write
   that creates objects ends with `app.refresh_objects` (a follow-up job that
   resets new plug-in objects: VW 2027 paints them only then).
 - `src/vwmcp/render.py`: `vw_render_layers`, draws exported geometry to a PNG
@@ -161,11 +163,21 @@ before changing anything that touches Vectorworks.
   `SetActiveLayerN`). Fine from the menu command (live 2026-11-17); vwx-mcp saw
   hangs from palette/timer contexts. Always go through `vwlib._activate_layer`.
 - Vectorworks merges consecutive scripted runs of MCP Run Job into one Cmd-Z.
-  Per-call undo is `vw_revert_last` (journal). Don't promise Cmd-Z granularity.
+  Per-call undo is `vw_revert_last` for journaled edits. ConnectCAD uses
+  `vw_connectcad_circuit_stage(action="cleanup")` to remove its worksheet.
+  The circuit remains in the drawing. Don't promise Cmd-Z granularity.
 - Test writes on throwaway documents only; ask the user which files are safe,
   and pass `document=` on every test write: Michael switches documents
   while Claude works (2026-11-19: a test ramp landed in his Visit Bushwick
-  model; reverted). Start a live session with `vw_list_documents`.
+  model; reverted). ConnectCAD staging uses the canonical `document_path`,
+  and later actions use the pinned stage. Start a live session with
+  `vw_list_documents`.
+- Run the authorized ConnectCAD picker script through **Tools > Plug-ins >
+  Run Script** with exclusive control of Vectorworks. Verify the local
+  invocation receipt and exact worksheet selection before **OK**. Keep
+  bridge jobs idle until dismissal. Verify the observed result with the
+  original attempt ID. Only enable writes on a home used exclusively by
+  marker-aware servers and Doctor. [ConnectCAD workflow](README.md#create-one-connectcad-circuit)
 
 ## Development
 

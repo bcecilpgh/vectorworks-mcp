@@ -339,7 +339,7 @@ class StageStore:
                 if job_id is None:
                     # Revoke the generation that any later publication callback must compare.
                     phase = "not_staged" if current["verb"] == "stage" else current.get("previous_phase")
-                    if phase not in {"not_staged", "ready", "verified", "invalid"}:
+                    if phase not in {"not_staged", "ready", "verified", "invalid", "unresolved"}:
                         return JobEvidence("unresolved")
                     self.transition(current["stage_id"], generation(current), {
                         "phase": phase, "operation_id": None, "verb": None,
