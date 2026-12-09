@@ -107,11 +107,15 @@ def _owned_worksheet(stage: dict, owned: dict | None) -> str | None:
             or owned.get("worksheet_final_name") != stage["worksheet_name"]):
         return None
     value = owned.get("worksheet_uuid")
+    if not isinstance(value, str):
+        return None
     try:
-        # Keep the raw form: Vectorworks compares the exact GetObjectUuid string.
-        return value if isinstance(value, str) and UUID(value).int else None
+        token = UUID(value)
     except ValueError:
         return None
+    # Vectorworks compares the exact GetObjectUuid string, which is canonical; UUID() also
+    # parses braces, URNs, case, hyphen and int() spellings, so accept only the canonical text.
+    return value if token.int and str(token) == value else None
 
 
 def _owned_patch(stage: dict, owned: dict | None) -> dict:
@@ -163,7 +167,11 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
         return stage
 
     outcome = evidence.outcome or {}
-    status = outcome.get("status")
+    declared = status = outcome.get("status")
+    if verb == "stage" and evidence.state == "terminal" and (
+            not isinstance(declared, str) or declared not in ("ready", "cleaned", "not_staged", "unresolved")):
+        # A native stage terminal always declares one of these; anything else cannot consume ownership.
+        raise StageEvidenceConflict("The worksheet result has no recognized stage status")
     patch = {"phase": "unresolved", "operation_error": outcome.get("error")}
     if verb == "stage":
         patch.update(_owned_patch(stage, evidence.owned))
@@ -181,8 +189,10 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
             status = None
     if verb == "stage":
         owned = "worksheet_uuid" in patch
-        # A stage outcome names a worksheet only after the bridge wrote its ownership receipt.
-        claimed = status in ("ready", "cleaned") or "worksheet_uuid" in outcome
+        # A stage outcome names a worksheet only after the bridge wrote its ownership receipt;
+        # judge the claim by the declared status, not the context downgrade, and by either key.
+        claimed = (declared in ("ready", "cleaned")
+                   or any(key in outcome for key in ("worksheet_uuid", "worksheet_name")))
         # Keep the binding so a restored receipt can settle this exact operation later.
         if not owned and not (status == "not_staged" and evidence.owned is None):
             raise StageEvidenceConflict("The worksheet result lacks exact ownership evidence")

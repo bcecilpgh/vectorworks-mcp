@@ -4,7 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -26,7 +26,10 @@ def rig(tmp_path, monkeypatch):
     socket_name = {"source": "OUT 1", "destination": "IN"}
     endpoints = {end: dict(value, device=end.title(), socket=socket_name[end]) for end, value in pair.items()}
     census = {"other-circuit": {"layer": "Other Layer", "fields": {"Number": "C-1"}}}
-    worksheet_uuid = str(uuid4())
+    # A hex letter in time_low keeps case-variant spellings distinct; version and variant stay v4.
+    worksheet_uuid = "a" + str(uuid4())[1:]
+    token = UUID(worksheet_uuid)
+    assert token.version == 4 and str(token) == worksheet_uuid
     calls_made = []
     fixture = SimpleNamespace(
         target=target, store=store, bridge=bridge, pair=pair, census=census, calls=calls_made,
@@ -390,15 +393,40 @@ _DAMAGED_OWNERSHIP = {
     "non_string_uuid": {"worksheet_uuid": 12345},
     "nil_uuid": {"worksheet_uuid": "00000000-0000-0000-0000-000000000000"},
 }
+# Spellings of the receipt's own UUID that uuid.UUID() still parses; native GetObjectUuid is canonical.
+_NONCANONICAL_SPELLINGS = {
+    "trailing_brace": lambda value: value + "}",
+    "leading_brace": lambda value: "{" + value,
+    "braced": lambda value: "{" + value + "}",
+    "urn": lambda value: "urn:uuid:" + value,
+    "uuid_prefix": lambda value: "uuid:" + value,
+    "hyphenless": lambda value: value.replace("-", ""),
+    "extra_hyphen": lambda value: value[:8] + "-" + value[8:],
+    "uppercase": str.upper,
+    "padded": lambda value: " " + value[1:],
+    "newline": lambda value: value[:-1] + "\n",
+    "underscore": lambda value: value[:9] + "_" + value[10:],
+    "plus_sign": lambda value: "+" + value[1:],
+    "hex_prefix": lambda value: "0x" + value[2:],
+    "unicode_digit": lambda value: value[:-1] + "\u0663",
+}
+_DAMAGED_OWNERSHIP.update({"spelling-" + name: name for name in _NONCANONICAL_SPELLINGS})
 
 
 def _damage_ownership(store, stage, damage, saved):
     path = store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
     saved.update(stage=stage, path=path, receipt=json.loads(path.read_text()))
-    if _DAMAGED_OWNERSHIP[damage] is None:
+    damaged = _DAMAGED_OWNERSHIP[damage]
+    if isinstance(damaged, str):
+        exact = saved["receipt"]["worksheet_uuid"]
+        spelling = _NONCANONICAL_SPELLINGS[damaged](exact)
+        # Known positive: the parser accepts the damaged spelling, so only a spelling check rejects it.
+        assert spelling != exact and UUID(spelling).int
+        damaged = {"worksheet_uuid": spelling}
+    if damaged is None:
         path.unlink()
     else:
-        write_evidence(path, {**saved["receipt"], **_DAMAGED_OWNERSHIP[damage]})
+        write_evidence(path, {**saved["receipt"], **damaged})
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -453,6 +481,7 @@ def test_ready_reconciliation_retries_after_exact_ownership_is_restored(
       for damage in ("missing", "invalid_names", "conflicting_uuid", "malformed_uuid")),
     # A quiescent result has no outcome; only exact ownership evidence may settle it.
     *(("quiescent", damage) for damage in ("missing", "invalid_names", "malformed_uuid", "non_string_uuid")),
+    *(("quiescent", "spelling-" + name) for name in _NONCANONICAL_SPELLINGS),
 ])
 def test_worksheet_claims_retain_binding_until_exact_ownership_is_restored(rig, outcome, damage):
     saved = {}
@@ -548,7 +577,11 @@ def test_definitive_not_staged_result_without_ownership_releases_the_drawing(rig
     assert rig.stage()["status"] == "ready"
 
 
-@pytest.mark.parametrize("value", ["not-a-uuid", 12345, "00000000-0000-0000-0000-000000000000"])
+@pytest.mark.parametrize("value", [
+    "not-a-uuid", 12345, "00000000-0000-0000-0000-000000000000",
+    "{4f9b7e1c-1c2d-4e5f-8a9b-0c1d2e3f4a5b}", "4F9B7E1C-1C2D-4E5F-8A9B-0C1D2E3F4A5B",
+    "urn:uuid:4f9b7e1c-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+])
 def test_agreeing_malformed_worksheet_identity_is_never_settled(rig, value):
     saved = {}
 
@@ -565,6 +598,161 @@ def test_agreeing_malformed_worksheet_identity_is_never_settled(rig, value):
     assert rig.store.get(bound["stage_id"]) == bound
     assert "worksheet_uuid" not in bound
     assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+
+
+@pytest.mark.parametrize(("status", "named"), [
+    ("ready", False), ("ready", True), ("cleaned", False), ("cleaned", True), ("unresolved", True),
+])
+def test_declared_worksheet_claim_needs_agreeing_ownership_despite_lost_context(rig, status, named):
+    saved = {}
+
+    def wrong_ownership(stage):
+        _damage_ownership(rig.store, stage, "conflicting_uuid", saved)
+
+    def report(result):
+        if status != "ready":
+            result.pop("staging_census")
+        result.update(status=status)
+        saved["outcome"] = dict(result)
+        # Drop the pinned layer and the worksheet UUID; optionally keep the worksheet name.
+        for key in ("layer_uuid", "worksheet_uuid") + (() if named else ("worksheet_name",)):
+            result.pop(key)
+
+    rig.mutate_hook = wrong_ownership
+    rig.outcome_hook = report
+    result = rig.stage("HDMI")
+    bound = saved["stage"]
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert "disagree" in result["error"]
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+
+    write_evidence(saved["path"], saved["receipt"])
+    terminal = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "terminal")
+    write_evidence(terminal, dict(evidence_identity(bound), outcome=saved["outcome"]))
+    rig.mutate_hook = rig.outcome_hook = None
+    rig.action(bound["stage_id"], "authorize")
+    assert rig.calls == calls_before
+    current = rig.store.get(bound["stage_id"])
+    assert current["phase"] == status
+    assert current["worksheet_uuid"] == saved["receipt"]["worksheet_uuid"]
+    assert current["operation_id"] is None and current["job_id"] is None and current["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    if status != "cleaned":
+        cleaned = rig.action(bound["stage_id"], "cleanup")
+        assert cleaned["status"] == "cleaned"
+        assert cleaned["worksheet_uuid"] == current["worksheet_uuid"]
+        assert rig.calls[len(calls_before):] == (["cleanup"] if status == "ready" else ["inspect_sheet", "cleanup"])
+    assert rig.store.active(rig.target["path"]) is None
+
+
+_NOT_STAGED_CLAIMS = {
+    "final_name": lambda stage: {"worksheet_name": stage["worksheet_name"]},
+    "temporary_name": lambda stage: {"worksheet_name": stage["temporary_worksheet_name"]},
+    "none_name": lambda stage: {"worksheet_name": None},
+    "empty_name": lambda stage: {"worksheet_name": ""},
+    "wrong_name": lambda stage: {"worksheet_name": "Other Sheet"},
+    "none_uuid": lambda stage: {"worksheet_uuid": None},
+}
+
+
+@pytest.mark.parametrize("claim", list(_NOT_STAGED_CLAIMS))
+def test_not_staged_result_naming_a_worksheet_keeps_the_drawing_reserved(rig, claim):
+    saved = {}
+
+    def fail_after_ownership_was_lost(stage):
+        rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned").unlink()
+        saved["stage"] = stage
+
+    def report(result):
+        for key in ("staging_census", "worksheet_uuid", "worksheet_name"):
+            result.pop(key)
+        result.update(status="not_staged", error="A reserved worksheet name is unavailable")
+        saved["outcome"] = dict(result)
+        result.update(_NOT_STAGED_CLAIMS[claim](saved["stage"]))
+
+    rig.mutate_hook = fail_after_ownership_was_lost
+    rig.outcome_hook = report
+    result = rig.stage()
+    bound = saved["stage"]
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    for _ in range(2):
+        assert rig.store.get(bound["stage_id"]) == bound
+        assert rig.store.active(rig.target["path"]) == bound
+        assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+        assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    blocked = rig.stage()
+    assert blocked["stage_id"] == bound["stage_id"] and blocked["status"] == "pending_result"
+    assert rig.calls == calls_before
+
+    terminal = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "terminal")
+    write_evidence(terminal, dict(evidence_identity(bound), outcome=saved["outcome"]))
+    rig.mutate_hook = rig.outcome_hook = None
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "not_staged"
+    released = rig.store.get(bound["stage_id"])
+    assert released["operation_id"] is None and released["job_id"] is None and "worksheet_uuid" not in released
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.store.active(rig.target["path"]) is None
+    assert rig.calls == calls_before
+    assert rig.stage()["status"] == "ready"
+
+
+_MISSING = object()
+_UNRECOGNIZED_STATUSES = {
+    "missing": _MISSING, "null": None, "trailing_space": "ready ", "leading_space": " ready",
+    "upper": "READY", "title": "Ready", "empty": "", "unknown": "staged", "number": 1, "zero": 0,
+    "true": True, "false": False, "float": 1.5, "list": ["ready"], "empty_list": [],
+    "dict": {"status": "ready"}, "empty_dict": {},
+}
+
+
+@pytest.mark.parametrize("status", list(_UNRECOGNIZED_STATUSES))
+def test_unrecognized_terminal_status_cannot_consume_ownership(rig, status):
+    saved = {}
+
+    def wrong_ownership(stage):
+        _damage_ownership(rig.store, stage, "conflicting_uuid", saved)
+
+    def report(result):
+        saved["outcome"] = dict(result)
+        result.pop("worksheet_uuid")
+        result.pop("worksheet_name")
+        if _UNRECOGNIZED_STATUSES[status] is _MISSING:
+            result.pop("status")
+        else:
+            result["status"] = _UNRECOGNIZED_STATUSES[status]
+
+    rig.mutate_hook = wrong_ownership
+    rig.outcome_hook = report
+    result = rig.stage("HDMI")
+    bound = saved["stage"]
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert "status" in result["error"]
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+
+    write_evidence(saved["path"], saved["receipt"])
+    terminal = rig.store.evidence_path(bound["stage_id"], bound["operation_id"], "terminal")
+    write_evidence(terminal, dict(evidence_identity(bound), outcome=saved["outcome"]))
+    rig.mutate_hook = rig.outcome_hook = None
+    rig.action(bound["stage_id"], "authorize")
+    assert rig.calls == calls_before
+    ready = rig.store.get(bound["stage_id"])
+    assert ready["phase"] == "ready"
+    assert ready["worksheet_uuid"] == saved["receipt"]["worksheet_uuid"]
+    assert ready["operation_id"] is None and ready["job_id"] is None and ready["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    cleaned = rig.action(bound["stage_id"], "cleanup")
+    assert cleaned["status"] == "cleaned" and cleaned["worksheet_uuid"] == ready["worksheet_uuid"]
+    assert rig.calls[len(calls_before):] == ["cleanup"]
+    assert rig.store.active(rig.target["path"]) is None
 
 
 def test_unbound_conflict_surfaces_unresolved_at_publication_and_recovery(rig, monkeypatch):
