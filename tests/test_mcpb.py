@@ -1,6 +1,9 @@
 """Claude Desktop extension bundle (.mcpb): manifest and contents."""
 
 import json
+import os
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -38,6 +41,19 @@ def test_manifest_lists_every_registered_tool():
     assert names == {t.name for t in mcp._tool_manager.list_tools()}
     for t in build_mcpb.manifest()["tools"]:
         assert t["description"] and len(t["description"]) < 300
+
+
+def test_standalone_manifest_lists_connectcad():
+    env = os.environ.copy()
+    env.pop("VWMCP_TOOLS_OFF", None)
+    output = subprocess.check_output(
+        [sys.executable, "-c", "import json, runpy, sys; "
+         "builder = runpy.run_path(sys.argv[1]); print(json.dumps(builder['manifest']()))",
+         str(ROOT / "scripts" / "build-mcpb.py")],
+        env=env,
+        text=True,
+    )
+    assert "vw_get_connectcad_schematic" in {tool["name"] for tool in json.loads(output)["tools"]}
 
 
 def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):

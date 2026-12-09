@@ -35,7 +35,7 @@ def test_tools_off_groups():
 
 def test_every_grouped_tool_exists():
     from vwmcp.app import mcp
-    from vwmcp.tools import drawing, generic, spotlight  # noqa: F401
+    from vwmcp.tools import connectcad, drawing, generic, spotlight  # noqa: F401
 
     names = {t.name for t in mcp._tool_manager.list_tools()}
     for group, tools in config.TOOL_GROUPS.items():

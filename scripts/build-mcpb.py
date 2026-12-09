@@ -54,7 +54,7 @@ def _first_sentence(text: str) -> str:
 
 def tool_entries() -> list[dict]:
     from vwmcp.app import mcp
-    from vwmcp.tools import drawing, generic, spotlight  # noqa: F401
+    from vwmcp.tools import connectcad, drawing, generic, spotlight  # noqa: F401
 
     return [{"name": t.name, "description": _first_sentence(t.description)}
             for t in sorted(mcp._tool_manager.list_tools(), key=lambda t: t.name)]

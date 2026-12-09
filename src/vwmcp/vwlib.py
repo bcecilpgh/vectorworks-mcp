@@ -241,6 +241,47 @@ def current_document():
     return _str(vs.GetFName())
 
 
+def _connectcad_sockets(device):
+    group = vs.GetCustomObjectProfileGroup(device)
+    if _is_nil(group):
+        return []
+    sockets = []
+    member = vs.FInGroup(group)
+    while not _is_nil(member):
+        if pio_name(member) == "Socket":
+            row = {"uuid": h_uuid(member)}
+            for field in ("name", "tag", "type", "signal", "connector"):
+                row[field] = _str(vs.GetRField(member, "Socket", field))
+            sockets.append(row)
+        member = vs.NextObj(member)
+    return sockets
+
+
+def get_connectcad_schematic():
+    document = current_document()
+    devices = []
+    for h in all_objects("(PON='Device')"):
+        row = {"uuid": h_uuid(h), "layer": _str(vs.GetLName(vs.GetLayer(h)))}
+        for field in ("name", "tag", "make", "model"):
+            row[field] = _str(vs.GetRField(h, "Device", field))
+        row["sockets"] = _connectcad_sockets(h)
+        devices.append(row)
+
+    circuits = []
+    for h in all_objects("(PON='Circuit')"):
+        row = {"uuid": h_uuid(h), "layer": _str(vs.GetLName(vs.GetLayer(h)))}
+        for field in ("Number", "Signal", "Cable"):
+            row[field.lower()] = _str(vs.GetRField(h, "Circuit", field))
+        for end, prefix in (("source", "Src"), ("destination", "Dst")):
+            row[end] = {
+                "device": _str(vs.GetRField(h, "Circuit", prefix + "_Dev_Name")),
+                "socket": _str(vs.GetRField(h, "Circuit", prefix + "_Skt_Name")),
+            }
+        circuits.append(row)
+
+    return {"document": document, "devices": devices, "circuits": circuits}
+
+
 def revert(ops):
     """Undo journaled tool calls: restore fields, delete created objects,
     move objects back, remove created layers/classes/resources."""

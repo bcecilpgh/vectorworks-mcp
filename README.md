@@ -127,6 +127,7 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_get_selection` | Selected objects: type, name, class, layer, bbox, records |
 | `vw_find_objects` | Find by class, layer, type, plug-in, record field value, name |
 | `vw_get_record`, `vw_set_record` | Read/write record fields or plug-in parameters |
+| `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
 | `vw_list_lighting_devices` | Every Lighting Device: unit, channel, address, purpose, position, type, color, gobo, focus… |
 | `vw_set_lighting_device_fields` | Bulk edit by position + unit number, channel, or uuid |
@@ -377,7 +378,8 @@ What is different here:
 
 If you draw buildings on Windows, vwx-mcp has far more tools. If you draw
 exact 2D architecture on a German Mac, Keystone (built on this code) goes
-much deeper there. If you need ConnectCAD, watch showcad-mcp. This project
+much deeper there. This server reads ConnectCAD schematics, and showcad-mcp
+focuses on ConnectCAD and Spotlight on Windows. This project
 is also listed on [Glama](https://glama.ai/mcp/servers/giorgiomoroder/vectorworks-mcp).
 
 ## License

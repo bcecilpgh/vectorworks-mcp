@@ -926,3 +926,25 @@ reverted; both censuses ended at their baselines.
   fixture type name (as on the BL plot).
 - `ForEachObject` with criteria and a direct `FLayer/FInLayer/NextObj` walk
   both return the same 273 devices, including ones on invisible layers.
+
+## ConnectCAD schematic inventory (live 2026-12-08, VW 2026 Update 7)
+
+- A copy of the shipped Sample Worksheets drawing returned 19 devices,
+  145 profile sockets and 3 circuits through the typed tool and the checked
+  bridge. Socket UUIDs matched across two reads of the open copy. The first
+  read left the edited indicator clear and produced no Script Errors alert. A
+  separate blank drawing returned empty device and circuit lists. The smoke
+  launcher initially stopped on the sample window title's
+  ` - FINGERPRINTED FILE` suffix. After the launcher recognized the suffix,
+  the operator reran it and confirmed both drawings stayed unedited.
+- Literal `PON='Device'` and `PON='Circuit'` criteria find placed schematic
+  objects. Get a device's direct profile members with
+  `GetCustomObjectProfileGroup`, `FInGroup` and `NextObj`, keeping only PIOs
+  with parametric record name `Socket`.
+- The Circuit record provides source and destination device and socket names
+  through `Src_Dev_Name`, `Src_Skt_Name`, `Dst_Dev_Name` and `Dst_Skt_Name`.
+  All six recorded endpoint pairs appeared in the sample socket inventory.
+  Duplicate device names, trailing spaces and a blank circuit number were
+  preserved. The internal endpoint ID fields were blank in this sample.
+  The bridge's safety table blocks `CC_GetCircuitSource` and
+  `CC_GetCircuitDest`, so the inventory reads the records directly.

@@ -20,7 +20,7 @@ before changing anything that touches Vectorworks.
   `app.EXPECTED_BRIDGE_VERSION` together whenever the job/result format changes.
 - `src/vwmcp/config.py`: `VWMCP_VW_VERSION` (else the year in `VWMCP_APP`, else
   the single installed version, else 2026) → app name, Plug-ins and Libraries
-  folders; `TOOL_GROUPS` + `VWMCP_TOOLS_OFF` hide spotlight/stage/plan tools
+  folders; `TOOL_GROUPS` + `VWMCP_TOOLS_OFF` hide optional tool groups
   (server.py removes them after import). One server per Vectorworks version; a second version
   gets its own server, `VWMCP_HOME` and bridge (`install-plugin --home`, which
   writes `vwmcp_home.txt` beside the bridge). See docs/claude-config.md.
@@ -37,6 +37,9 @@ before changing anything that touches Vectorworks.
   helper, annotations. `drawing.py` (2026-11-17): libraries, plug-in objects,
   layers/classes, move/delete, view; live-tested the same day (vs-notes
   "Drawing tools").
+- `src/vwmcp/tools/connectcad.py`: read-only schematic inventory (devices,
+  profile sockets, circuits with recorded endpoints). Tool group `connectcad`.
+  Live on Vectorworks 2026 Update 7 (see vs-notes).
 - `src/vwmcp/library.py`: finds library `.vwx` files on disk (app + user folders).
 - `src/vwmcp/mvr.py` (+ `vwlib.mvr_data`): `vw_mvr_check`, MVR export pre-flight;
   pure checks over device rows (2026-11-20, offline). `hookup.py`: `vw_import_hookup`,
@@ -321,8 +324,9 @@ Distribution:
 - [ ] PyPI release (`vwmcp`; check the name is free), then MCP registry
       (`server.json` + `mcp-name` comment in README are ready).
 - [x] CI (2026-11-19): `.github/workflows/tests.yml`, pytest + lint + build on macOS and Linux.
-- [ ] Stretch from the original brief: ConnectCAD signal/cable tools,
-      Vision/MVR export, GDTF fixture mapping.
+- [~] ConnectCAD: read schematic devices, sockets and circuits. Signal tracing,
+      device placement and circuit creation remain on the roadmap.
+- [ ] Stretch from the original brief: Vision/MVR export, GDTF fixture mapping.
 
 ## Landscape (checked 2026-11-20)
 

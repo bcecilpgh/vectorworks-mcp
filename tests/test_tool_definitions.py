@@ -39,4 +39,9 @@ def test_merged_tools_are_gone_and_the_count_is_known():
     assert not names & {"vw_get_pio_parameters", "vw_set_pio_parameters", "vw_exec_file",
                         "vw_list_library_files", "vw_list_library_resources"}
     assert {"vw_list_library", "vw_get_record", "vw_set_record", "vw_exec_python"} <= names
-    assert len(names) == 61  # 54 + rename/delete layer and class, rotate, duplicate, save (2026-11-25)
+    assert len(names) == 62  # 61 existing tools plus the ConnectCAD schematic inventory
+
+
+def test_connectcad_tool_is_read_only():
+    tool = next(t for t in _tools() if t.name == "vw_get_connectcad_schematic")
+    assert tool.annotations.read_only_hint is True
