@@ -1200,3 +1200,10 @@ reverted; both censuses ended at their baselines.
   native Device with the original make and model. All four socket names,
   directions, signal values, and connectors matched the library device.
   [Placing a device symbol](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Placing_a_basic_device_or_device_symbol.htm)
+- The packaged `vw_trace_connectcad_signal` followed two recorded circuits
+  in the real drawing copy. An independent packaged inventory read selected
+  the control by matching the incoming destination and outgoing source to
+  the same uniquely resolved IO socket. The trace returned those circuits
+  at hops one and two, stopped at the receiving Device's separate routing
+  boundary, and reported `truncated=false`. The result describes recorded
+  connectivity and does not establish routing inside that Device.

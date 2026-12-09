@@ -128,6 +128,7 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_find_objects` | Find by class, layer, type, plug-in, record field value, name |
 | `vw_get_record`, `vw_set_record` | Read/write record fields or plug-in parameters |
 | `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
+| `vw_trace_connectcad_signal` | Trace recorded circuits downstream or upstream from one socket, continuing only through the exact same IO socket |
 | `vw_stage_connectcad_circuit` | Stage a worksheet for one ConnectCAD circuit in a saved drawing |
 | `vw_connectcad_circuit_stage` | Read stage status, authorize the native picker, verify its result or clean up the owned worksheet |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
@@ -171,6 +172,36 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_point_to_world` | Drawing x, y of a pixel in the last mapped screenshot (Top/Plan), no job |
 | `vw_doctor` | Setup check from inside Claude: bridge, menu command file, Claude configs, process, stale files, log; `fix=True` reinstalls a missing bridge |
 | `vw_vs_lookup` | Search the `vs.*` API of *your* Vectorworks, with signatures |
+
+## Trace recorded ConnectCAD signals
+
+Use `vw_get_connectcad_schematic` to choose a Device UUID and one of its
+Socket UUIDs, then call `vw_trace_connectcad_signal(device_uuid=...,
+socket_uuid=...)`. The default `direction="downstream"` requires an OUT or
+IO starting socket; `direction="upstream"` requires IN or IO. A mismatched
+starting type returns a `direction_mismatch` stop. The limits are
+`max_hops=32` (1–100) and `max_circuits=500` (1–5000).
+
+Each read-only call takes one active-document snapshot and returns its
+document name, start, scope, circuit evidence with hop counts and endpoint
+resolutions, stops, and `truncated`. Recorded endpoint names match literally
+and case-sensitively across the inventory. Duplicate Device names or duplicate
+Socket names within a Device remain ambiguous; missing names remain
+unresolved. The tool rejects missing or duplicate object UUIDs and a starting
+Socket outside the specified Device.
+
+The trace retains fan-out and continues only through the exact same uniquely
+resolved IO Socket. It never infers routing between separate sockets inside
+a Device. Ordinary IN/OUT endpoints, ambiguous or unresolved names, and
+revisited IO sockets stop that leg. Circuit evidence is returned once in
+breadth-first hop/UUID order. `truncated=true` means eligible evidence was
+omitted by a limit; an exact-bound result can be complete.
+
+The inventory excludes referenced layers, symbol definitions, viewport
+contents, and nested adapters. A trace does not establish full-system
+coverage, electrical compatibility, or active switching state. Read again
+after drawing changes. Set `VWMCP_TOOLS_OFF=connectcad` and restart the server
+to hide the entire ConnectCAD tool group.
 
 ## Create one ConnectCAD circuit
 
@@ -256,8 +287,8 @@ copy the folder into `~/.claude/skills/`. Claude Desktop: paste the file's
 text into a project's instructions.
 
 The [ConnectCAD skill](skills/vectorworks-connectcad/SKILL.md) covers
-schematic inventory, following recorded endpoints, placing devices with
-their sockets, and the native circuit worksheet workflow.
+schematic inventory, recorded signal tracing through IO sockets, placing
+devices with their sockets, and the native circuit worksheet workflow.
 
 ## Your drawing data and NDAs
 

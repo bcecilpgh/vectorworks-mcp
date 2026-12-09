@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from vwmcp.app import mcp
-from vwmcp.tools import drawing, generic, spotlight  # noqa: F401
+from vwmcp.tools import connectcad, drawing, generic, spotlight  # noqa: F401
 
 import importlib.util
 
@@ -59,6 +59,7 @@ def test_standalone_manifest_lists_connectcad():
     )
     names = Counter(tool["name"] for tool in json.loads(output)["tools"])
     assert names["vw_get_connectcad_schematic"] == 1
+    assert names["vw_trace_connectcad_signal"] == 1
     assert names["vw_stage_connectcad_circuit"] == 1
     assert names["vw_connectcad_circuit_stage"] == 1
 
@@ -73,7 +74,9 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
             "src/vwmcp/server.py", "src/vwmcp/vwlib.py", "src/vwmcp/menu/MCP Run Job.vsm",
             "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py",
             "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_workflow.py",
-            "src/vwmcp/connectcad_native.py", "src/vwmcp/connectcad_native_job.py"} <= names
+            "src/vwmcp/connectcad_native.py", "src/vwmcp/connectcad_native_job.py",
+            "src/vwmcp/connectcad_trace.py", "skills/vectorworks-spotlight/SKILL.md",
+            "skills/vectorworks-connectcad/SKILL.md"} <= names
     assert not any(n.startswith(("tests/", "docs/", "scripts/", ".github/")) for n in names)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
     assert manifest["version"] == build_mcpb.project_version()

@@ -1,6 +1,6 @@
 ---
 name: vectorworks-connectcad
-description: Inspect a Vectorworks ConnectCAD schematic, follow recorded circuit endpoints, place a library Device with sockets, or create and verify one supported circuit using vectorworks-mcp.
+description: Inspect a Vectorworks ConnectCAD schematic, trace recorded signal connections through IO sockets, place a library Device with sockets, or create and verify one supported circuit using vectorworks-mcp.
 ---
 
 # ConnectCAD through vectorworks-mcp
@@ -14,15 +14,42 @@ observe it through the UI and leave bridge jobs idle.
 ## Read devices and follow circuits
 
 Call `vw_get_connectcad_schematic` for placed devices, profile sockets, and
-recorded circuit endpoints. Match device and socket names exactly. Carry
-the UUIDs through each match. Where two sockets share the same recorded
-endpoint name, report the ambiguity. A display tag can differ from the name
-used in a circuit.
+recorded circuit endpoints. Choose the starting Device and its Socket by
+their UUIDs, then call `vw_trace_connectcad_signal(device_uuid=...,
+socket_uuid=...)`. Both UUIDs must be nonempty and the Socket must belong to
+the specified Device. The trace rejects a snapshot with missing or duplicate
+Device, Socket, or Circuit UUIDs; Socket UUIDs must be unique across Devices.
 
-Follow the recorded source-to-destination direction. Continue through
-another circuit when both legs resolve to the same IO socket. At a device
-with separate input and output sockets, use a documented internal route
-before treating the legs as a continuous signal path.
+The default `direction="downstream"` starts at an OUT or IO socket. Use
+`direction="upstream"` to start at an IN or IO socket and follow recorded
+circuits in reverse. An incompatible starting type returns a
+`direction_mismatch` stop. `max_hops` defaults to 32 (allowed 1–100) and
+`max_circuits` to 500 (allowed 1–5000).
+
+Each call reads one active-document snapshot and returns its document name,
+start UUIDs, scope, circuit records with hop counts and endpoint resolutions,
+stops, and `truncated`. Match recorded Device and Socket names literally and
+case-sensitively across the whole inventory. Duplicate Device names stay
+ambiguous even if only one has the named Socket; duplicate Socket names on
+one Device are also ambiguous. Empty or missing endpoint names are
+unresolved. A circuit's layer, a display tag, or a blank internal endpoint ID
+cannot disambiguate a name.
+
+Continue only when both circuit legs resolve uniquely to the exact same IO
+Socket. The tool never bridges separate sockets inside a Device. Ordinary
+IN and OUT endpoints stop with `device_routing_unknown`; ambiguous or
+unresolved endpoints stop that leg while preserving the circuit as evidence.
+Read endpoint resolutions and stops before describing a continuous path.
+Fan-out is retained, each circuit appears once in breadth-first hop/UUID
+order, and revisiting an IO Socket stops that leg. `truncated=true` means a
+budget omitted eligible circuit evidence; reaching an exact budget alone
+does not imply truncation.
+
+The inventory and trace exclude referenced layers, symbol definitions,
+viewport contents, and nested adapters. They do not establish full-system
+coverage, electrical compatibility, device-internal routing, or active
+switching state. Read again after changes: the trace describes only its
+single snapshot. The tool is read-only and belongs to the `connectcad` group.
 
 ## Place a library device
 
