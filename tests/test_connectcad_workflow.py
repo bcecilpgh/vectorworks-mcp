@@ -382,19 +382,34 @@ def test_negative_reconciliation_retains_binding_when_execution_claim_exists(
     assert rig.calls == []
 
 
+_DAMAGED_OWNERSHIP = {
+    "missing": None,
+    "invalid_names": {"worksheet_final_name": "Different worksheet"},
+    "conflicting_uuid": {"worksheet_uuid": "4f9b7e1c-1c2d-4e5f-8a9b-0c1d2e3f4a5b"},
+    "malformed_uuid": {"worksheet_uuid": "not-a-uuid"},
+    "non_string_uuid": {"worksheet_uuid": 12345},
+    "nil_uuid": {"worksheet_uuid": "00000000-0000-0000-0000-000000000000"},
+}
+
+
+def _damage_ownership(store, stage, damage, saved):
+    path = store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
+    saved.update(stage=stage, path=path, receipt=json.loads(path.read_text()))
+    if _DAMAGED_OWNERSHIP[damage] is None:
+        path.unlink()
+    else:
+        write_evidence(path, {**saved["receipt"], **_DAMAGED_OWNERSHIP[damage]})
+
+
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("damage", ["missing", "invalid_names"])
+@pytest.mark.parametrize("damage", ["missing", "invalid_names", "conflicting_uuid", "malformed_uuid",
+                                    "non_string_uuid", "nil_uuid"])
 def test_ready_reconciliation_retries_after_exact_ownership_is_restored(
         rig, historical_receipt, legacy, damage):
     saved = {}
 
     def damage_ownership(stage):
-        path = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
-        saved.update(stage=stage, path=path, receipt=json.loads(path.read_text()))
-        if damage == "missing":
-            path.unlink()
-        else:
-            write_evidence(path, {**saved["receipt"], "worksheet_final_name": "Different worksheet"})
+        _damage_ownership(rig.store, stage, damage, saved)
 
     if legacy:
         bound = historical_receipt("stage", "ready")
@@ -431,6 +446,125 @@ def test_ready_reconciliation_retries_after_exact_ownership_is_restored(
         assert cleaned["worksheet_uuid"] == ready["worksheet_uuid"]
         assert cleaned["signal"] == "HDMI"
         assert rig.store.active(rig.target["path"]) is None
+
+
+@pytest.mark.parametrize(("outcome", "damage"), [
+    *((outcome, damage) for outcome in ("cleaned", "unresolved")
+      for damage in ("missing", "invalid_names", "conflicting_uuid", "malformed_uuid")),
+    # A quiescent result has no outcome; only exact ownership evidence may settle it.
+    *(("quiescent", damage) for damage in ("missing", "invalid_names", "malformed_uuid", "non_string_uuid")),
+])
+def test_worksheet_claims_retain_binding_until_exact_ownership_is_restored(rig, outcome, damage):
+    saved = {}
+
+    def damage_ownership(stage):
+        _damage_ownership(rig.store, stage, damage, saved)
+        if outcome == "quiescent":
+            raw = rig.store.root / "results" / (stage["job_id"] + ".json")
+            raw.parent.mkdir(exist_ok=True)
+            write_evidence(raw, {"id": stage["job_id"], "ok": False, "error": "Interrupted after ownership"})
+            raise calls.VWError("Interrupted after ownership")
+
+    def report(result):
+        result.pop("staging_census")
+        result.update(status=outcome, error="Simulated worksheet failure")
+
+    rig.mutate_hook = damage_ownership
+    rig.outcome_hook = report
+    result = rig.stage("HDMI")
+    bound = saved["stage"]
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+
+    write_evidence(saved["path"], saved["receipt"])
+    rig.mutate_hook = rig.outcome_hook = None
+    settled = rig.action(bound["stage_id"], "authorize")
+    assert rig.calls == calls_before
+    current = rig.store.get(bound["stage_id"])
+    assert settled["status"] == current["phase"] == ("cleaned" if outcome == "cleaned" else "unresolved")
+    assert current["worksheet_uuid"] == saved["receipt"]["worksheet_uuid"]
+    assert current["operation_id"] is None and current["job_id"] is None and current["verb"] is None
+    assert not protected_job_marker(rig.store.root, bound["job_id"]).exists()
+    if outcome != "cleaned":
+        assert current["ownership_operation_id"] == bound["operation_id"]
+        assert rig.action(bound["stage_id"], "cleanup")["status"] == "cleaned"
+        assert rig.calls[-2:] == ["inspect_sheet", "cleanup"]
+    assert rig.store.active(rig.target["path"]) is None
+
+
+@pytest.mark.parametrize("outcome", ["quiescent", "unresolved"])
+def test_unknown_result_without_ownership_keeps_the_drawing_reserved(rig, outcome):
+    saved = {}
+
+    def fail_before_ownership(stage):
+        rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned").unlink()
+        saved["stage"] = stage
+        if outcome == "quiescent":
+            raw = rig.store.root / "results" / (stage["job_id"] + ".json")
+            raw.parent.mkdir(exist_ok=True)
+            write_evidence(raw, {"id": stage["job_id"], "ok": False, "error": "Interrupted before ownership"})
+            raise calls.VWError("Interrupted before ownership")
+
+    def report(result):
+        for key in ("staging_census", "worksheet_uuid", "worksheet_name"):
+            result.pop(key)
+        result.update(status="unresolved", error="CreateWS failed")
+
+    rig.mutate_hook = fail_before_ownership
+    rig.outcome_hook = report
+    result = rig.stage()
+    bound = saved["stage"]
+    calls_before = list(rig.calls)
+    assert result["status"] == "unresolved"
+    for _ in range(2):
+        assert rig.store.get(bound["stage_id"]) == bound
+        assert rig.store.active(rig.target["path"]) == bound
+        assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
+        assert rig.action(bound["stage_id"], "cleanup")["status"] == "unresolved"
+    assert rig.calls == calls_before
+
+
+def test_definitive_not_staged_result_without_ownership_releases_the_drawing(rig):
+    def fail_before_writing(stage):
+        rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned").unlink()
+
+    def report(result):
+        for key in ("staging_census", "worksheet_uuid", "worksheet_name"):
+            result.pop(key)
+        result.update(status="not_staged", error="A reserved worksheet name is unavailable")
+
+    rig.mutate_hook = fail_before_writing
+    rig.outcome_hook = report
+    result = rig.stage()
+    assert result["status"] == "not_staged"
+    stage = rig.store.get(result["stage_id"])
+    assert stage["operation_id"] is None and stage["job_id"] is None and "worksheet_uuid" not in stage
+    assert rig.store.active(rig.target["path"]) is None
+    rig.mutate_hook = rig.outcome_hook = None
+    assert rig.stage()["status"] == "ready"
+
+
+@pytest.mark.parametrize("value", ["not-a-uuid", 12345, "00000000-0000-0000-0000-000000000000"])
+def test_agreeing_malformed_worksheet_identity_is_never_settled(rig, value):
+    saved = {}
+
+    def damage_ownership(stage):
+        path = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
+        write_evidence(path, {**json.loads(path.read_text()), "worksheet_uuid": value})
+        saved["stage"] = stage
+
+    rig.mutate_hook = damage_ownership
+    rig.outcome_hook = lambda result: result.update(worksheet_uuid=value)
+    result = rig.stage()
+    bound = saved["stage"]
+    assert result["status"] == "unresolved"
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert "worksheet_uuid" not in bound
+    assert protected_job_marker(rig.store.root, bound["job_id"]).exists()
 
 
 def test_unbound_conflict_surfaces_unresolved_at_publication_and_recovery(rig, monkeypatch):

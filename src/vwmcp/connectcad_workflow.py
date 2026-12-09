@@ -101,13 +101,25 @@ def _read(bridge: Bridge, operation: str, target: dict, stage: dict, receipt_pat
     return result
 
 
-def _owned_patch(stage: dict, owned: dict | None) -> dict:
-    if (not owned or not owned.get("worksheet_uuid")
-            or owned.get("worksheet_name") != stage["temporary_worksheet_name"]
+def _owned_worksheet(stage: dict, owned: dict | None) -> str | None:
+    """Return the raw worksheet UUID that a well-formed ownership receipt names."""
+    if (not isinstance(owned, dict) or owned.get("worksheet_name") != stage["temporary_worksheet_name"]
             or owned.get("worksheet_final_name") != stage["worksheet_name"]):
+        return None
+    value = owned.get("worksheet_uuid")
+    try:
+        # Keep the raw form: Vectorworks compares the exact GetObjectUuid string.
+        return value if isinstance(value, str) and UUID(value).int else None
+    except ValueError:
+        return None
+
+
+def _owned_patch(stage: dict, owned: dict | None) -> dict:
+    worksheet = _owned_worksheet(stage, owned)
+    if worksheet is None:
         return {}
     return {
-        "worksheet_uuid": owned["worksheet_uuid"],
+        "worksheet_uuid": worksheet,
         "ownership_operation_id": stage["operation_id"],
         "ownership_job_id": stage["job_id"],
     }
@@ -169,8 +181,13 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
             status = None
     if verb == "stage":
         owned = "worksheet_uuid" in patch
-        if status == "ready" and not owned:
-            raise StageEvidenceConflict("The ready worksheet result requires its exact ownership receipt")
+        # A stage outcome names a worksheet only after the bridge wrote its ownership receipt.
+        claimed = status in ("ready", "cleaned") or "worksheet_uuid" in outcome
+        # Keep the binding so a restored receipt can settle this exact operation later.
+        if not owned and not (status == "not_staged" and evidence.owned is None):
+            raise StageEvidenceConflict("The worksheet result lacks exact ownership evidence")
+        if claimed and (not owned or outcome.get("worksheet_uuid") != patch["worksheet_uuid"]):
+            raise StageEvidenceConflict("The worksheet result and its ownership receipt disagree")
         if status == "not_staged" and not evidence.owned:
             patch["phase"] = "not_staged"
         elif status == "ready" and owned:
