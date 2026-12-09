@@ -1104,3 +1104,41 @@ reverted; both censuses ended at their baselines.
   The later run also checked the current SQLite reservation under a
   transaction during each writer call and used a one-time execution
   claim. The bundled Python reported SQLite `3.34.0`.
+
+### Native Run Script handoff (live on macOS 31.7.0 build 879357)
+
+- A checked job renamed the static worksheet in one of two byte-identical
+  scratch drawings. Both copies retained the same worksheet UUID. The
+  actual Select Worksheet dropdown showed only the fresh name on the
+  intended drawing and only the old name on the same-title control.
+  The same fresh name also appeared after activating a different layer
+  in its own drawing. The dropdown distinguished the files. Layer
+  identity required an in-app check.
+- A small Python file run through Tools > Plug-ins > Run Script checked
+  the saved path, active layer, edit context, worksheet identity, all
+  worksheet cells, and the original Circuit records. It called
+  `DoMenuTextByName("Make Connections from List", 0)` from that same
+  Vectorworks script context. The script refused the wrong layer and the
+  same-title wrong file before opening the picker. On the correct layer
+  of a drawing with two design layers, it recorded the checked context,
+  opened the expected picker, and returned after dismissal. The circuit
+  census contained exactly one added circuit, `MCP-003`, attached at
+  both ends on `Design Layer-1`. Every original record matched.
+  [Running scripts](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/Scripts/Running_scripts.htm)
+  [DoMenuTextByName](https://github.com/Vectorworks/developer-scripting/blob/main/Function%20Reference/Functions/DoMenuTextByName.md)
+- The successful import changed the worksheet from 4 by 22 to 4 by 23
+  and inserted a leftmost `Check` column. The data row said
+  `* circuit not on drawing` even though the new circuit was present and
+  attached. The staged matrix establishes readiness before import. The
+  complete circuit census establishes the result after import.
+- In a separate scratch copy, native Undo immediately after a direct
+  worksheet import restored the full original Circuit census and all
+  88 stored and displayed worksheet cells. The worksheet kept its UUID
+  and the name it held immediately before import. An Undo attempted
+  after bridge reads did not remove the circuit on the earlier control.
+  The immediate Undo control ran without an intervening job or edit.
+- A single read through the automatic macOS trigger from the agent
+  session, with the exact scratch file open and no picker, timed out
+  unclaimed. Its AppleScript process remained pending and returned no
+  diagnostic before termination. The in-app Tools > MCP Run Job
+  command continued to claim guarded reads.
