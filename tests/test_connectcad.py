@@ -4,10 +4,12 @@ import os
 import subprocess
 import sys
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
-from vwmcp import calls, vwlib
+import vwmcp_bridge as embedded_bridge
+from vwmcp import calls, connectcad_stage, vwlib
 
 
 def test_schematic_delegates_one_read(monkeypatch):
@@ -152,6 +154,9 @@ def test_connectcad_accepts_exact_attached_delta_and_replay(worksheet_stage, cir
     assert vwlib._connectcad_verify_delta(worksheet_stage, baseline, current) == "worksheet-id"
     with pytest.raises(ValueError, match="missing"):
         vwlib._connectcad_verify_delta(worksheet_stage, baseline, baseline)
+    replaced = dict(baseline, expected_fields_new_id=current["worksheet-id"])
+    with pytest.raises(ValueError, match="replaced"):
+        vwlib._connectcad_verify_delta(worksheet_stage, baseline, replaced)
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -173,6 +178,9 @@ def test_connectcad_refuses_change_to_original_or_other_layer(worksheet_stage, c
         vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
     del current["other-id"]
     current["native-id"] = {"layer": "Hidden Layer", "fields": current["native-id"]["fields"]}
+    with pytest.raises(ValueError, match="original circuit"):
+        vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
+    current["native-id"] = dict(baseline["native-id"], fields=dict(baseline["native-id"]["fields"], Cable="changed"))
     with pytest.raises(ValueError, match="original circuit"):
         vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
     current["native-id"] = baseline["native-id"]
@@ -262,7 +270,13 @@ def test_connectcad_census_keeps_hidden_and_grouped_records(monkeypatch):
     api.GetRField.side_effect = lambda h, _record, field: h + " " + field
     monkeypatch.setattr(vwlib, "vs", api, raising=False)
     objects = ["one", "two", "three"]
-    monkeypatch.setattr(vwlib, "all_objects", lambda _criteria: objects)
+
+    def visit(callback, criteria):
+        assert criteria == "((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"
+        for h in objects:
+            callback(h)
+
+    api.ForEachObject.side_effect = visit
 
     assert vwlib._connectcad_census() == {
         "a": {"layer": "Design Layer-1", "fields": {"Number": "one Number", "Other Field": "one Other Field"}},
@@ -376,3 +390,367 @@ def test_connectcad_verify_rechecks_matching_endpoints_after_import(
     names["second"] = "MovedVDA"
     with pytest.raises(ValueError, match="endpoint"):
         vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
+
+
+@pytest.fixture
+def published_stage(tmp_path, saved_document, worksheet_stage, live_pair):
+    _api, target = saved_document
+    store = connectcad_stage.StageStore(tmp_path)
+    identifiers = {"stage_id": uuid4().hex, "operation_id": uuid4().hex}
+    fields = dict(identifiers, verb="stage", layer=worksheet_stage["layer"],
+                  circuit_number=worksheet_stage["circuit_number"],
+                  worksheet_name=worksheet_stage["worksheet_name"],
+                  temporary_worksheet_name="MCP Temporary Worksheet")
+    for end in ("source", "destination"):
+        fields[end] = dict(worksheet_stage[end], **worksheet_stage["pair"][end])
+    reservation = store.reserve_stage(target, worksheet_stage["pair"], fields)["stage"]
+    hooks = store.publication_hooks(reservation)
+    job_id = "00000000000000000012-33-000001"
+    (tmp_path / "jobs").mkdir()
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    intent = store.evidence_path(identifiers["stage_id"], identifiers["operation_id"], "intent")
+    running = tmp_path / "jobs" / (job_id + ".running")
+    running.write_text(json.dumps({"id": job_id}))
+    payload = dict(identifiers, revision=reservation["revision"])
+    return store, target, payload, intent
+
+
+def test_connectcad_recognizes_current_bound_intent(published_stage):
+    _store, target, payload, intent = published_stage
+    actual = vwlib._connectcad_published_intent("stage", target, payload, intent)
+    assert actual["operation_id"] == payload["operation_id"]
+    assert actual["document"] == target
+    assert actual["revision"] == payload["revision"] + 1
+
+
+@pytest.mark.parametrize("key", ["operation_id", "stage_id", "revision", "document", "verb", "job_id"])
+def test_connectcad_rejects_stale_or_mismatched_intent(published_stage, key):
+    _store, target, payload, intent = published_stage
+    value = json.loads(intent.read_text())
+    value[key] = "does not match"
+    connectcad_stage.write_evidence(intent, value)
+    with pytest.raises(ValueError, match="execution intent"):
+        vwlib._connectcad_published_intent("stage", target, payload, intent)
+
+
+@pytest.mark.parametrize("mode", ["valid", "raw", "no types", "no safety", "missing wrapper", "dialogs"])
+def test_connectcad_checks_writers_through_real_bridge_executor(monkeypatch, mode):
+    vs = Mock()
+    functions = ("CreateWS", "SetWSCellFormula", "SetName", "DelObject")
+    signatures = {name: (None, "") for name in functions if name != "SetName" or mode != "missing wrapper"}
+    monkeypatch.setattr(embedded_bridge, "load_tables", lambda _vs: {
+        "types": {} if mode == "no types" else signatures,
+        "safety": {} if mode == "no safety" else {"OtherFunction": "interactive"},
+    })
+    job = {
+        "code": calls.VWLIB_SOURCE + "\n_connectcad_require_checked_writers(" + repr(functions) + ")",
+        "check": mode != "raw",
+        "allow_dialogs": mode == "dialogs",
+    }
+    from io import StringIO
+
+    response = {}
+    if mode == "valid":
+        embedded_bridge._run_job(job, response, StringIO(), vs)
+        assert response["ok"]
+    else:
+        with pytest.raises(ValueError, match="checked"):
+            embedded_bridge._run_job(job, response, StringIO(), vs)
+    for name in functions:
+        getattr(vs, name).assert_not_called()
+
+
+@pytest.fixture
+def staged_writes(worksheet_stage, live_pair, published_stage, circuit_census, monkeypatch):
+    api, target, _names, _profiles = live_pair
+    store, _target, payload, intent = published_stage
+    stage = dict(worksheet_stage, **payload, temporary_worksheet_name="MCP Temporary Worksheet")
+    stage.pop("worksheet_uuid")
+    for end in ("source", "destination"):
+        stage[end] = dict(stage[end], **stage["pair"][end])
+    baseline, _current = circuit_census
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: baseline)
+    monkeypatch.setattr(vwlib, "_connectcad_require_checked_writers", lambda _names: None)
+    resource = {"name": None, "cells": {}}
+    device_api = api.GetObjectByUuid.side_effect
+    device_uuid = api.GetObjectUuid.side_effect
+    api.CreateWS.side_effect = lambda name, *_size: resource.update(name=name) or "sheet"
+    api.GetName.side_effect = lambda h: resource["name"] if h == "sheet" else "Device"
+    api.GetObject.side_effect = lambda name: "sheet" if name == resource["name"] else None
+    api.GetObjectByUuid.side_effect = (
+        lambda uuid: ("sheet" if resource["name"] else None) if uuid == "sheet-id" else device_api(uuid)
+    )
+    api.GetObjectUuid.side_effect = lambda h: "sheet-id" if h == "sheet" else device_uuid(h)
+    api.GetTypeN.side_effect = lambda h: 18 if h == "sheet" else 86
+    api.GetWSRowColumnCount.return_value = (4, 22)
+    api.IsWSDatabaseRow.return_value = False
+    api.GetWSCellFormula.side_effect = lambda _h, row, column: resource["cells"].get((row, column), "")
+    api.GetWSCellString.side_effect = api.GetWSCellFormula.side_effect
+    api.SetWSCellFormula.side_effect = (
+        lambda _h, row, col, _bottom, _right, literal: resource["cells"].update({(row, col): literal})
+    )
+    api.SetName.side_effect = lambda _h, name: resource.update(name=name)
+    api.DelObject.side_effect = lambda _h: resource.update(name=None)
+    return api, target, stage, intent, store, resource
+
+
+def test_connectcad_stage_writes_exact_worksheet_and_durable_receipts(staged_writes, captured_worksheet):
+    api, target, payload, intent, store, resource = staged_writes
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert response["status"] == "ready"
+    assert resource["name"] == payload["worksheet_name"]
+    assert response["worksheet_uuid"] == "sheet-id"
+    assert response["worksheet_cells"] == [list(row) for row in captured_worksheet]
+    stage = store.get(payload["stage_id"])
+    observed = store.observe(stage)
+    assert observed.state == "terminal"
+    assert observed.owned["worksheet_uuid"] == "sheet-id"
+    assert observed.owned["worksheet_name"] == payload["temporary_worksheet_name"]
+    assert observed.outcome == response
+    api.DelObject.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", [
+    "before create", "before rename", "failed readback", "post-rename readback", "failed deletion",
+])
+def test_connectcad_stage_requires_current_intent_and_exact_cleanup(staged_writes, phase):
+    api, target, payload, intent, store, resource = staged_writes
+    if phase == "before create":
+        intent.unlink()
+        with pytest.raises(ValueError, match="execution intent"):
+            vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+        assert not api.CreateWS.called
+        return
+    if phase == "before rename":
+        writer = api.SetWSCellFormula.side_effect
+
+        def revoke_after_final_write(h, row, col, bottom, right, literal):
+            writer(h, row, col, bottom, right, literal)
+            if (row, col) == (4, 19):
+                intent.unlink()
+
+        api.SetWSCellFormula.side_effect = revoke_after_final_write
+    elif phase == "post-rename readback":
+        original = api.GetWSCellFormula.side_effect
+        api.GetWSCellFormula.side_effect = (
+            lambda h, row, col: "=1" if (row, col) == (4, 4) and resource["name"] == payload["worksheet_name"]
+            else original(h, row, col)
+        )
+    else:
+        api.GetWSCellFormula.side_effect = lambda *_args: "wrong text"
+        if phase == "failed deletion":
+            api.DelObject.side_effect = RuntimeError("delete failed")
+
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    if phase == "post-rename readback":
+        api.SetName.assert_called_once()
+    else:
+        api.SetName.assert_not_called()
+    cleaned = phase in ("failed readback", "post-rename readback")
+    assert result["status"] == ("cleaned" if cleaned else "unresolved")
+    if phase == "before rename":
+        api.DelObject.assert_not_called()
+    if cleaned:
+        api.DelObject.assert_called_once_with("sheet")
+        assert resource["name"] is None
+    observed = store.observe(store.get(payload["stage_id"]))
+    assert observed.owned["worksheet_uuid"] == "sheet-id"
+    assert observed.outcome == result
+
+
+@pytest.mark.parametrize("name", ["=1+1", "0012"])
+def test_connectcad_stage_refuses_unproven_live_literals_before_writing(staged_writes, name):
+    api, target, payload, intent, store, _resource = staged_writes
+    live_field = api.GetRField.side_effect
+    api.GetRField.side_effect = (
+        lambda h, record, field: name if h == "second" and field == "name" else live_field(h, record, field)
+    )
+    payload["source"] = dict(payload["source"], device=name)
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert response["status"] == "not_staged"
+    assert "literal" in response["error"]
+    for writer in ("CreateWS", "SetWSCellFormula", "SetName", "DelObject"):
+        getattr(api, writer).assert_not_called()
+    assert store.observe(store.get(payload["stage_id"])).owned is None
+
+
+@pytest.mark.parametrize("change", [None, "replacement", "receipt", "intent", "absent stale"])
+def test_connectcad_cleanup_deletes_only_exact_owned_worksheet(staged_writes, change, monkeypatch):
+    api, target, payload, intent, store, resource = staged_writes
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    bound = store.get(payload["stage_id"])
+    operation = uuid4().hex
+    cleaning = store.transition(payload["stage_id"], connectcad_stage.generation(bound), {
+        "phase": "cleaning", "verb": "cleanup", "operation_id": operation, "job_id": None,
+        "worksheet_uuid": ready["worksheet_uuid"], "ownership_operation_id": payload["operation_id"],
+        "ownership_job_id": bound["job_id"],
+    })
+    hooks = store.publication_hooks(cleaning)
+    job_id = "00000000000000000012-33-000002"
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    running = store.root / "jobs" / (job_id + ".running")
+    running.write_text(json.dumps({"id": job_id}))
+    cleaning_intent = store.evidence_path(payload["stage_id"], operation, "intent")
+    cleanup = dict(payload, operation_id=operation, revision=cleaning["revision"],
+                   worksheet_uuid=ready["worksheet_uuid"],
+                   ownership_operation_id=payload["operation_id"], ownership_job_id=bound["job_id"])
+    if change == "replacement":
+        find = api.GetObject.side_effect
+        api.GetObject.side_effect = lambda name: "replacement" if name == resource["name"] else find(name)
+    elif change == "receipt":
+        owned = store.evidence_path(payload["stage_id"], payload["operation_id"], "owned")
+        receipt = json.loads(owned.read_text())
+        receipt["worksheet_uuid"] = "other-id"
+        connectcad_stage.write_evidence(owned, receipt)
+    elif change == "intent":
+        cleaning_intent.unlink()
+    elif change == "absent stale":
+        resource["name"] = None
+        confirm = vwlib._connectcad_confirm_owned_receipt
+
+        def confirm_after_advance(*args):
+            result = confirm(*args)
+            current = store.get(payload["stage_id"])
+            store.transition(current["stage_id"], connectcad_stage.generation(current), {"phase": "unresolved"})
+            return result
+
+        monkeypatch.setattr(vwlib, "_connectcad_confirm_owned_receipt", confirm_after_advance)
+
+    if change == "intent":
+        with pytest.raises(ValueError, match="execution intent"):
+            vwlib.connectcad_circuit_job("cleanup", target, cleanup, str(cleaning_intent))
+    else:
+        response = vwlib.connectcad_circuit_job("cleanup", target, cleanup, str(cleaning_intent))
+        assert response["status"] == ("cleaned" if change is None else "unresolved")
+        if change == "absent stale":
+            assert "generation" in response["error"]
+        assert store.observe(store.get(payload["stage_id"])).outcome == response
+    if change is None:
+        api.DelObject.assert_called_once_with("sheet")
+        assert resource["name"] is None
+    else:
+        api.DelObject.assert_not_called()
+
+
+def test_connectcad_authorization_rechecks_census_before_picker(staged_writes):
+    api, target, payload, intent, _store, _resource = staged_writes
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    candidate = dict(payload, worksheet_uuid=ready["worksheet_uuid"], staging_census=ready["staging_census"])
+    auth = vwlib.connectcad_circuit_job("authorize", target, candidate)
+    assert auth["authorization_census"] == ready["staging_census"]
+    candidate["staging_census"] = {}
+    with pytest.raises(ValueError, match="census changed"):
+        vwlib.connectcad_circuit_job("authorize", target, candidate)
+    api.DelObject.assert_not_called()
+
+
+def test_connectcad_inspects_owned_incomplete_resource_or_exact_absence(staged_writes):
+    api, target, payload, intent, store, resource = staged_writes
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    bound = store.get(payload["stage_id"])
+    candidate = dict(payload, worksheet_uuid=ready["worksheet_uuid"],
+                     ownership_job_id=bound["job_id"], ownership_operation_id=payload["operation_id"])
+    api.GetWSRowColumnCount.return_value = (5, 22)
+    state = vwlib.connectcad_circuit_job("inspect_sheet", target, candidate, str(intent))
+    assert state["worksheet_state"] == "owned"
+    assert state["worksheet_name"] == resource["name"]
+    resource["name"] = None
+    state = vwlib.connectcad_circuit_job("inspect_sheet", target, candidate, str(intent))
+    assert state["worksheet_state"] == "absent"
+    api.DelObject.assert_not_called()
+
+
+@pytest.mark.parametrize("before", ["create", "rename"])
+def test_connectcad_rejects_database_generation_change(staged_writes, circuit_census, monkeypatch, before):
+    api, target, payload, intent, store, _resource = staged_writes
+    bound = store.get(payload["stage_id"])
+    baseline, _ = circuit_census
+
+    def advance():
+        store.transition(bound["stage_id"], connectcad_stage.generation(bound), {"phase": "unresolved"})
+        assert intent.is_file()
+        assert (store.root / "jobs" / (bound["job_id"] + ".running")).is_file()
+
+    if before == "create":
+        def census_after_advance():
+            advance()
+            return baseline
+
+        monkeypatch.setattr(vwlib, "_connectcad_census", census_after_advance)
+    else:
+        check_sheet = vwlib._connectcad_check_worksheet
+
+        def sheet_after_advance(stage):
+            result = check_sheet(stage)
+            advance()
+            return result
+
+        monkeypatch.setattr(vwlib, "_connectcad_check_worksheet", sheet_after_advance)
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert result["status"] == ("not_staged" if before == "create" else "unresolved")
+    assert "generation" in result["error"]
+    if before == "create":
+        api.CreateWS.assert_not_called()
+    api.SetName.assert_not_called()
+    api.DelObject.assert_not_called()
+
+
+def test_connectcad_rejects_already_started_job_before_ownership_exists(staged_writes):
+    api, target, payload, intent, _store, _resource = staged_writes
+    marker = vwlib._connectcad_receipt_path(intent, "executing")
+    vwlib._connectcad_claim_execution(marker)
+    with pytest.raises(ValueError, match="already started"):
+        vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    api.CreateWS.assert_not_called()
+
+
+def test_connectcad_invalid_context_gets_definitive_prewrite_receipt(staged_writes):
+    api, target, payload, intent, store, _resource = staged_writes
+    api.GetPref.return_value = True
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert result["status"] == "not_staged"
+    assert "top-level" in result["error"]
+    evidence = store.observe(store.get(payload["stage_id"]))
+    assert evidence.state == "terminal" and evidence.outcome == result
+    api.CreateWS.assert_not_called()
+
+
+def test_connectcad_refuses_same_generation_payload_different_from_store(staged_writes):
+    api, target, payload, intent, _store, _resource = staged_writes
+    payload["circuit_number"] = "MCP-072"
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert result["status"] == "not_staged"
+    assert "durable reservation" in result["error"]
+    api.CreateWS.assert_not_called()
+
+
+def test_connectcad_wont_record_ownership_for_a_different_create_handle(staged_writes):
+    api, target, payload, intent, store, resource = staged_writes
+    actions = ("GetObjectByUuid", "GetName", "GetObjectUuid", "GetTypeN", "GetObject")
+    original = {name: getattr(api, name).side_effect for name in actions}
+    api.GetObjectByUuid.side_effect = (
+        lambda uuid: "other-sheet" if uuid == "sheet-id" and resource["name"] else original["GetObjectByUuid"](uuid)
+    )
+    api.GetName.side_effect = lambda h: original["GetName"]("sheet" if h == "other-sheet" else h)
+    api.GetObjectUuid.side_effect = lambda h: original["GetObjectUuid"]("sheet" if h == "other-sheet" else h)
+    api.GetTypeN.side_effect = lambda h: original["GetTypeN"]("sheet" if h == "other-sheet" else h)
+    api.GetObject.side_effect = lambda name: "other-sheet" if name == resource["name"] else original["GetObject"](name)
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert result["status"] == "unresolved"
+    assert store.observe(store.get(payload["stage_id"])).owned is None
+    api.SetWSCellFormula.assert_not_called()
+    api.DelObject.assert_not_called()
+
+
+def test_connectcad_definitively_refuses_blocked_create_wrapper(staged_writes, monkeypatch):
+    api, target, payload, intent, store, _resource = staged_writes
+    tables = {"safety": {"CreateWS": "interactive"}, "types": {}}
+    checked = embedded_bridge.CheckedVS(api, tables, allow_dialogs=False)
+    monkeypatch.setattr(vwlib, "vs", checked)
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert response["status"] == "not_staged"
+    assert "opens a dialog" in response["error"]
+    assert store.observe(store.get(payload["stage_id"])).outcome == response
+    api.CreateWS.assert_not_called()

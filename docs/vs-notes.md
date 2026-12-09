@@ -1074,3 +1074,23 @@ reverted; both censuses ended at their baselines.
   layers and viewport objects pending coverage controls in those contexts.
   [Criteria and selectors](https://www.vectorworks.co.jp/develop/ScriptReference/Appendix/appendix.html)
   [Referenced-layer API](https://www.vectorworks.co.jp/develop/ScriptReference/Pages/Layers.html#IsLayerReferenced)
+- A viewport-annotation circuit was absent from `(PON='Circuit')` and
+  present in the expanded circuit scan and annotation group. Its layer
+  was unavailable to the expanded census. The guarded job refused to
+  establish a complete census for that drawing.
+  [Viewport annotation API](https://www.vectorworks.co.jp/develop/ScriptReference/Pages/ObjectsGroups.html)
+- Both the saved native polyline and worksheet arrow passed the live
+  attachment predicate. A fresh shape-derived circuit used the arrow's
+  same number, signal, layer and endpoint names. All original Circuit
+  records were unchanged. The shape's internal endpoint IDs were blank
+  after reset. Both socket circuit counts stayed blank, so the predicate
+  refused it. Native Undo removed that shape-derived circuit and restored
+  the exact pre-shape census. This verifies Undo for the shape control.
+  Worksheet-command Undo and a destination move through Object Info
+  remain unverified.
+- Two tracked scratch runs created a temporary worksheet, verified the
+  full readback, renamed it and persisted matching owned and terminal
+  receipts. Guarded cleanup removed the sheet by its exact identities.
+  The later run also checked the current SQLite reservation under a
+  transaction during each writer call and used a one-time execution
+  claim. The bundled Python reported SQLite `3.34.0`.

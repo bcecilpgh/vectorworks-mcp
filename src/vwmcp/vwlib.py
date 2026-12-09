@@ -418,16 +418,331 @@ def _connectcad_require_unused(stage, census):
                 raise ValueError("A selected endpoint already appears in a Circuit record")
 
 
+def _connectcad_require_checked_writers(names):
+    import sys
+
+    if type(vs).__name__ != "CheckedVS" or sys.modules.get("vs") is not vs:
+        raise ValueError("Worksheet writes require the checked Vectorworks bridge")
+    tables = vs._vw_tables
+    if not tables.get("safety") or not tables.get("types") or vs._vw_dialogs is not False:
+        raise ValueError("Worksheet writes require both checked bridge tables with dialogs disabled")
+    for name in names:
+        writer = getattr(vs, name, None)
+        if not callable(writer) or getattr(writer, "_vwmcp_checked", False) is not True:
+            raise ValueError("The worksheet writer %s is not checked" % name)
+
+
+def _connectcad_published_intent(operation, document, stage, receipt_path):
+    import json
+    import re
+    from pathlib import Path
+    from uuid import UUID
+
+    problem = "The worksheet execution intent does not match the published operation"
+    try:
+        stage_id, operation_id = stage["stage_id"], stage["operation_id"]
+        for identifier in (stage_id, operation_id):
+            token = UUID(identifier)
+            if token.version != 4 or token.hex != identifier:
+                raise ValueError(problem)
+        path = Path(receipt_path)
+        if (not path.is_absolute() or path.resolve(strict=True) != path
+                or path.name != operation_id + ".intent.json"
+                or path.parent.name != stage_id or path.parent.parent.name != "connectcad-stages"):
+            raise ValueError(problem)
+        intent = json.loads(path.read_text(encoding="utf-8"))
+        job_id = intent["job_id"]
+        if not re.fullmatch(r"[0-9]{20}-[0-9]+-[0-9]{6,}", job_id):
+            raise ValueError(problem)
+        identity = {"version": 1, "stage_id": stage_id, "operation_id": operation_id,
+                    "verb": operation, "job_id": job_id, "document": document}
+        stages_dir = path.parent.parent
+        marker = stages_dir / "protected_jobs" / job_id
+        running = stages_dir.parent / "jobs" / (job_id + ".running")
+        if (intent != dict(identity, revision=stage["revision"] + 1)
+                or json.loads(marker.read_text(encoding="utf-8")) != identity
+                or json.loads(running.read_text(encoding="utf-8"))["id"] != job_id
+                or running.with_suffix(".cancelled").exists()
+                or (stages_dir.parent / "results" / (job_id + ".json")).exists()):
+            raise ValueError(problem)
+        return intent
+    except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(problem) from exc
+
+
+def _connectcad_receipt_path(intent_path, kind):
+    from pathlib import Path
+
+    return Path(intent_path).with_suffix("").with_suffix("." + kind + ".json")
+
+
+def _connectcad_write_receipt(path, payload):
+    import json
+    import os
+    import tempfile
+
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _connectcad_owned_handle(stage, uuid):
+    names = (stage["temporary_worksheet_name"], stage["worksheet_name"])
+    h = vs.GetObjectByUuid(uuid)
+    resolutions = [vs.GetObject(name) for name in names]
+    if _is_nil(h) and all(_is_nil(found) for found in resolutions):
+        return None
+    if _is_nil(h) or vs.GetTypeN(h) != 18 or h_uuid(h) != uuid:
+        raise ValueError("The owned worksheet UUID, name or type cannot be reconciled")
+    name = vs.GetName(h)
+    if (name not in names or str(resolutions[names.index(name)]) != str(h)
+            or not _is_nil(resolutions[1 - names.index(name)])):
+        raise ValueError("The owned worksheet names cannot be reconciled")
+    return h
+
+
+def _connectcad_remove_sheet(stage, uuid, mutate):
+    h = _connectcad_owned_handle(stage, uuid)
+    if h is not None:
+        mutate("DelObject", h)
+        if _connectcad_owned_handle(stage, uuid) is not None:
+            raise ValueError("The owned worksheet still exists after deletion")
+
+
+def _connectcad_stage_sheet(context, stage, intent_path, identity, mutate):
+    temporary = stage["temporary_worksheet_name"]
+    final = stage["worksheet_name"]
+    result = dict(context, stage_id=stage["stage_id"], circuit_number=stage["circuit_number"])
+    owned = None
+    write_started = False
+
+    def will_create():
+        nonlocal write_started
+        write_started = True
+
+    try:
+        census = _connectcad_census()
+        pair = _connectcad_pair(stage["pair"])
+        if any(pair[end] != stage[end] for end in pair):
+            raise ValueError("A staged endpoint identity or name changed")
+        result.update(pair)
+        _connectcad_require_unused(stage, census)
+        cells = _connectcad_worksheet_cells(stage)
+        if (not temporary or not final or _connectcad_lookup_key(temporary) == _connectcad_lookup_key(final)
+                or any(not _is_nil(vs.GetObject(name)) for name in (temporary, final))):
+            raise ValueError("A reserved worksheet name is unavailable")
+
+        try:
+            h = mutate("CreateWS", temporary, 4, 22, before_call=will_create)
+        except Exception as exc:
+            if (type(exc).__module__ == type(vs).__module__
+                    and type(exc).__name__ in ("VSArgumentError", "VSUnsafeError")):
+                write_started = False
+            raise
+        if _is_nil(h) or vs.GetTypeN(h) != 18 or vs.GetName(h) != temporary:
+            raise ValueError("Vectorworks did not return the exact temporary worksheet")
+        uuid = h_uuid(h)
+        if not uuid or str(_connectcad_owned_handle(stage, uuid)) != str(h):
+            raise ValueError("Cannot establish an exact temporary worksheet UUID")
+        _connectcad_write_receipt(_connectcad_receipt_path(intent_path, "owned"), dict(
+            identity, worksheet_uuid=uuid, worksheet_name=temporary, worksheet_final_name=final,
+        ))
+        owned = uuid
+        result.update(worksheet_uuid=uuid, worksheet_name=temporary)
+        for row, row_values in enumerate(cells, 1):
+            for col, value in enumerate(row_values, 1):
+                if value:
+                    mutate("SetWSCellFormula", h, row, col, row, col, value)
+        exact = dict(stage, worksheet_uuid=uuid)
+        _connectcad_check_worksheet(dict(exact, worksheet_name=temporary))
+        if not _is_nil(vs.GetObject(final)):
+            raise ValueError("The reserved final worksheet name is now in use")
+        mutate("SetName", h, final)
+        result["worksheet_name"] = final
+        _connectcad_check_worksheet(exact)
+        if not _is_nil(vs.GetObject(temporary)):
+            raise ValueError("The temporary worksheet name remains in use")
+        if census != _connectcad_census():
+            raise ValueError("The Circuit census changed while staging the worksheet")
+        result.update(status="ready", worksheet_cells=[list(row) for row in cells],
+                      staging_census=census)
+    except Exception as exc:
+        result.update(status="unresolved" if write_started else "not_staged", error=str(exc))
+        if owned:
+            try:
+                _connectcad_remove_sheet(stage, owned, mutate)
+            except Exception as cleanup_error:
+                result["cleanup_error"] = str(cleanup_error)
+            else:
+                result["status"] = "cleaned"
+    return result
+
+
+def _connectcad_confirm_owned_receipt(context, stage, intent_path):
+    import json
+    from pathlib import Path
+    from uuid import UUID
+
+    operation = stage["ownership_operation_id"]
+    token = UUID(operation)
+    if token.version != 4 or token.hex != operation:
+        raise ValueError("Invalid worksheet ownership operation")
+    directory = Path(intent_path).parent
+    owner_path = directory / (operation + ".owned.json")
+    if (not directory.is_absolute() or directory.parent.name != "connectcad-stages"
+            or directory.name != stage["stage_id"] or owner_path.resolve(strict=True) != owner_path):
+        raise ValueError("The worksheet ownership receipt path does not match the stage")
+    uuid = stage["worksheet_uuid"]
+    receipt = json.loads(owner_path.read_text(encoding="utf-8"))
+    expected = {
+        "version": 1, "stage_id": stage["stage_id"], "operation_id": operation,
+        "verb": "stage", "job_id": stage["ownership_job_id"], "document": context["document"],
+        "worksheet_uuid": uuid, "worksheet_name": stage["temporary_worksheet_name"],
+        "worksheet_final_name": stage["worksheet_name"],
+    }
+    if not uuid or any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError("The worksheet ownership receipt does not match the stage")
+    return uuid
+
+
+def _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate):
+    uuid = stage["worksheet_uuid"]
+    result = dict(context, stage_id=stage["stage_id"], worksheet_uuid=uuid,
+                  worksheet_name=stage["worksheet_name"])
+    try:
+        _connectcad_confirm_owned_receipt(context, stage, intent_path)
+        with reserve():
+            owned = _connectcad_owned_handle(stage, uuid)
+        if owned is not None:
+            mutate("DelObject", owned)
+            with reserve():
+                if _connectcad_owned_handle(stage, uuid) is not None:
+                    raise ValueError("The owned worksheet still exists after deletion")
+    except Exception as exc:
+        return dict(result, status="unresolved", error=str(exc))
+    return dict(result, status="cleaned")
+
+
+def _connectcad_compare_reservation(db, identity, stage):
+    import json
+
+    operation = identity["verb"]
+    current = db.execute(
+        "SELECT file_key, phase, revision, payload FROM stages WHERE stage_id=?",
+        (identity["stage_id"],),
+    ).fetchone()
+    phase = "staging" if operation == "stage" else "cleaning"
+    if current is None or current[:3] != (identity["document"]["path"], phase, identity["revision"]):
+        raise ValueError("The worksheet operation generation changed")
+    payload = json.loads(current[3])
+    if any(payload.get(key) != identity[key] for key in ("operation_id", "job_id", "verb", "document")):
+        raise ValueError("The worksheet operation generation changed")
+    if stage is None:
+        return
+    keys = ("layer", "temporary_worksheet_name", "worksheet_name")
+    if operation == "stage":
+        keys += ("pair", "source", "destination", "circuit_number")
+    else:
+        keys += ("worksheet_uuid", "ownership_job_id", "ownership_operation_id")
+    if any(payload.get(key) != stage[key] for key in keys):
+        raise ValueError("The worksheet request differs from the durable reservation")
+
+
+def _connectcad_claim_execution(path):
+    import os
+
+    try:
+        marker = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise ValueError("The worksheet operation already started executing") from exc
+    try:
+        os.fsync(marker)
+    finally:
+        os.close(marker)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _connectcad_sheet_mutation(operation, target, stage, intent_path):
+    from contextlib import closing, contextmanager
+    from pathlib import Path
+
+    identity = _connectcad_published_intent(operation, target, stage, intent_path)
+    terminal = _connectcad_receipt_path(intent_path, "terminal")
+    if terminal.exists() or _connectcad_receipt_path(intent_path, "owned").exists():
+        raise ValueError("The worksheet operation already has a receipt")
+    _connectcad_claim_execution(_connectcad_receipt_path(intent_path, "executing"))
+    database = Path(intent_path).parent.parent / "stages.sqlite3"
+
+    @contextmanager
+    def reserve(check_payload=True):
+        # Keep the generation stable through the drawing observation or write.
+        with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            _connectcad_compare_reservation(db, identity, stage if check_payload else None)
+            if _connectcad_published_intent(operation, target, stage, intent_path) != identity:
+                raise ValueError("The worksheet execution intent changed during the operation")
+            yield
+
+    def mutate(name, *args, before_call=None):
+        with reserve():
+            if before_call is not None:
+                before_call()
+            return getattr(vs, name)(*args)
+
+    try:
+        import sqlite3
+
+        with reserve(check_payload=False):
+            pass
+        context = _connectcad_context(target, stage["layer"])
+        names = ("CreateWS", "SetWSCellFormula", "SetName", "DelObject") if operation == "stage" else ("DelObject",)
+        _connectcad_require_checked_writers(names)
+    except Exception as exc:
+        result = {"status": "not_staged" if operation == "stage" else "unresolved",
+                  "stage_id": stage["stage_id"], "document": target, "error": str(exc)}
+    else:
+        result = (_connectcad_stage_sheet(context, stage, intent_path, identity, mutate)
+                  if operation == "stage" else _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate))
+
+    _connectcad_write_receipt(terminal, dict(identity, outcome=result))
+    return result
+
+
 def connectcad_circuit_job(operation, target_document, stage, receipt_path=None):
-    """Run the guarded read operations inside Vectorworks."""
+    """Run a document-pinned ConnectCAD worksheet operation inside Vectorworks."""
+    if operation in ("stage", "cleanup"):
+        return _connectcad_sheet_mutation(operation, target_document, stage, receipt_path)
     context = _connectcad_context(target_document, stage.get("layer"))
     if operation == "identify":
         return context
     if operation == "inspect_sheet":
+        if receipt_path is not None:
+            uuid = _connectcad_confirm_owned_receipt(context, stage, receipt_path)
+            owned = _connectcad_owned_handle(stage, uuid)
+            return dict(context, worksheet_state="absent" if owned is None else "owned",
+                        worksheet_name=None if owned is None else vs.GetName(owned), worksheet_uuid=uuid)
         _connectcad_check_worksheet(stage)
         return dict(context, worksheet_name=stage["worksheet_name"],
                     worksheet_uuid=stage["worksheet_uuid"])
-    if operation not in ("inspect_pair", "verify"):
+    if operation not in ("inspect_pair", "authorize", "verify"):
         raise ValueError("This ConnectCAD worksheet operation is unavailable")
 
     census = _connectcad_census()
@@ -438,6 +753,14 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
         return result
     if any(pair[end] != stage[end] for end in pair):
         raise ValueError("A staged endpoint identity or name changed")
+    if operation == "authorize":
+        baseline = stage.get("authorization_census", stage["staging_census"])
+        if census != baseline:
+            raise ValueError("The Circuit census changed before authorization")
+        _connectcad_check_worksheet(stage)
+        _connectcad_require_unused(stage, census)
+        return dict(result, authorization_census=census,
+                    worksheet_name=stage["worksheet_name"], worksheet_uuid=stage["worksheet_uuid"])
     circuit_uuid = _connectcad_verify_delta(stage, stage["authorization_census"], census)
     if circuit_uuid is None:
         _connectcad_check_worksheet(stage)
