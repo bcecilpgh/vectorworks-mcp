@@ -55,6 +55,14 @@ def generation(stage: dict) -> dict:
     return {key: stage[key] for key in _GENERATION}
 
 
+def stage_signal(stage: dict) -> str:
+    """Only a missing legacy key defaults to the unknown signal."""
+    value = stage.get("signal", "???")
+    if not isinstance(value, str) or value not in ("???", "HDMI"):
+        raise StageError("Unsupported ConnectCAD stage signal; expected ??? or HDMI")
+    return value
+
+
 def evidence_identity(stage: dict) -> dict:
     return {"version": 1, **{key: stage[key] for key in (
         "stage_id", "operation_id", "verb", "job_id", "document",
@@ -204,6 +212,7 @@ class StageStore:
             stage = json.loads(row["payload"])
         except json.JSONDecodeError as exc:
             raise StageError("The worksheet stage record is unreadable") from exc
+        stage_signal(stage)
         return {**stage, "stage_id": row["stage_id"], "phase": row["phase"],
                 "revision": row["revision"]}
 
@@ -234,7 +243,8 @@ class StageStore:
     def reserve_stage(self, document: dict, pair: dict, intent: dict) -> dict:
         stage_id = _storage_id(intent["stage_id"])
         _storage_id(intent["operation_id"])
-        payload = {**intent, "document": document, "pair": pair,
+        signal = stage_signal(intent)
+        payload = {**intent, "signal": signal, "document": document, "pair": pair,
                    "attempt_id": None, "job_id": None, "picker_outcome": None,
                    "preparation_receipt_version": PREPARATION_RECEIPT_VERSION, "prepared_job_id": None}
         with self._connection(write=True) as db:
@@ -242,13 +252,15 @@ class StageStore:
             if existing is not None:
                 if existing["pair"] != pair:
                     raise StageBusy("A different ConnectCAD pair is already staged in this drawing")
+                if stage_signal(existing) != signal:
+                    raise StageBusy("A different ConnectCAD signal is already staged for this pair")
                 return {"created": False, "stage": existing}
             db.execute("INSERT INTO stages VALUES (?, ?, 'staging', 0, ?)",
                        (stage_id, document["path"], json.dumps(payload)))
             return {"created": True, "stage": {**payload, "phase": "staging", "revision": 0}}
 
     def transition(self, stage_id: str, expected: dict, patch: dict) -> dict:
-        if {"stage_id", "document", "pair", "revision"} & patch.keys():
+        if {"stage_id", "document", "pair", "signal", "revision"} & patch.keys():
             raise StageError("The worksheet stage identity cannot be changed")
         with self._connection(write=True) as db:
             current = self._decode(db.execute("SELECT * FROM stages WHERE stage_id=?",

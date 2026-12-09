@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from typing import Literal
 from uuid import UUID, uuid4
 
 from vwmcp import calls
@@ -17,6 +18,7 @@ from vwmcp.connectcad_stage import (
     attempt_token,
     document_path,
     generation,
+    stage_signal,
 )
 
 
@@ -32,7 +34,8 @@ def _response(stage: dict, status: str | None = None, **details) -> dict:
     if status is None:
         status = {"verified": "verified_receipt", "staging": "pending_result",
                   "cleaning": "pending_result", "authorizing": "pending_result"}.get(phase, phase)
-    fields = ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid", "circuit_number", "source", "destination")
+    fields = ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid", "circuit_number",
+              "source", "destination", "signal")
     return {
         "status": status, "stage_id": stage["stage_id"],
         "document_path": document["path"], "document_name": document["name"],
@@ -54,7 +57,7 @@ def _drawing_payload(stage: dict) -> dict:
         "stage_id", "operation_id", "revision", "layer", "layer_uuid", "pair", "source", "destination",
         "worksheet_name", "temporary_worksheet_name", "worksheet_uuid", "circuit_number",
         "staging_census", "authorization_census", "circuit_uuid", "ownership_operation_id",
-        "ownership_job_id",
+        "ownership_job_id", "signal",
     )
     return {key: stage[key] for key in keys if key in stage}
 
@@ -153,6 +156,9 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
     if verb == "stage":
         patch.update(_owned_patch(stage, evidence.owned))
     if status in ("ready", "cleaned"):
+        if (("signal" in outcome) != ("signal" in stage)
+                or outcome.get("signal") != stage.get("signal")):
+            raise StageEvidenceConflict("The worksheet result signal differs from the durable reservation")
         if "layer_uuid" not in stage:
             if not _matches_historical_worksheet_result(stage, outcome, patch):
                 raise StageEvidenceConflict(
@@ -214,8 +220,10 @@ def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
     return _response(current, **({"error": message} if message else {}))
 
 
-def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: dict) -> dict:
+def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: dict,
+                  signal: Literal["???", "HDMI"] = "???") -> dict:
     """Prepare one exact worksheet for the saved drawing and resolved endpoints."""
+    signal = stage_signal({"signal": signal})
     key = document_path(requested_path)
     selected = _selected_pair(pair)
     with ExitStack() as publishing:
@@ -224,19 +232,21 @@ def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: 
             if active:
                 if active["pair"] != selected:
                     return _response(active, "stage_busy")
+                if stage_signal(active) != signal:
+                    return _response(active, "stage_busy", error="A different signal is already staged for this pair")
                 return _response(active)
 
             target = {"path": key, "name": key.rsplit("/", 1)[-1]}
             try:
                 context = _read(bridge, "identify", target, {})
-                resolved = _read(bridge, "inspect_pair", target, dict(context, pair=selected))
+                resolved = _read(bridge, "inspect_pair", target, dict(context, pair=selected, signal=signal))
             except DrawingRefusal as exc:
                 return {"status": "invalid_request", "error": str(exc), "document_path": key}
 
             stage_id, operation = uuid4().hex, uuid4().hex
             publishing.enter_context(store.operation_lock(operation))
             reservation = store.reserve_stage(target, selected, {
-                "stage_id": stage_id, "operation_id": operation, "verb": "stage",
+                "stage_id": stage_id, "operation_id": operation, "verb": "stage", "signal": signal,
                 "layer": context["layer"], "layer_uuid": context["layer_uuid"], "source": resolved["source"],
                 "destination": resolved["destination"],
                 "temporary_worksheet_name": "MCP Pending " + stage_id,

@@ -390,7 +390,15 @@ def _connectcad_lookup_key(name):
     return name.strip().casefold()
 
 
-def _connectcad_pair(pair):
+def _connectcad_signal(stage):
+    value = stage.get("signal", "???")
+    if not isinstance(value, str) or value not in ("???", "HDMI"):
+        raise ValueError("Unsupported ConnectCAD stage signal; expected ??? or HDMI")
+    return value
+
+
+def _connectcad_pair(pair, signal="???"):
+    signal = _connectcad_signal({"signal": signal})
     devices = []
     for h in all_objects("((ALL) & INOBJECT & INSYMBOL & INVIEWPORT)"):
         if vs.GetTypeN(h) != 86:
@@ -429,8 +437,8 @@ def _connectcad_pair(pair):
         same_socket_names = sum(_connectcad_lookup_key(other["name"]) == socket_key for other in sockets)
         if not key or not socket_key or same_device_names != 1 or same_socket_names != 1:
             raise ValueError("The %s endpoint name is ambiguous or unsupported" % end)
-        if socket["type"] != direction or socket["signal"] != "???":
-            raise ValueError("The %s endpoint must be %s with signal ???" % (end, direction))
+        if socket["type"] != direction or socket["signal"] != signal:
+            raise ValueError("The %s endpoint must be %s with signal %s" % (end, direction, signal))
         selected[end] = {"device_uuid": device_uuid, "socket_uuid": socket_uuid,
                          "device": name, "socket": socket["name"]}
     return selected
@@ -560,6 +568,8 @@ def _connectcad_stage_sheet(context, stage, intent_path, identity, mutate):
     temporary = stage["temporary_worksheet_name"]
     final = stage["worksheet_name"]
     result = dict(context, stage_id=stage["stage_id"], circuit_number=stage["circuit_number"])
+    if "signal" in stage:
+        result["signal"] = stage["signal"]
     owned = None
     write_started = False
 
@@ -569,7 +579,7 @@ def _connectcad_stage_sheet(context, stage, intent_path, identity, mutate):
 
     try:
         census = _connectcad_census()
-        pair = _connectcad_pair(stage["pair"])
+        pair = _connectcad_pair(stage["pair"], _connectcad_signal(stage))
         if any(pair[end] != stage[end] for end in pair):
             raise ValueError("A staged endpoint identity or name changed")
         result.update(pair)
@@ -656,6 +666,8 @@ def _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate):
     uuid = stage["worksheet_uuid"]
     result = dict(context, stage_id=stage["stage_id"], worksheet_uuid=uuid,
                   worksheet_name=stage["worksheet_name"])
+    if "signal" in stage:
+        result["signal"] = stage["signal"]
     try:
         _connectcad_confirm_owned_receipt(context, stage, intent_path)
         with reserve():
@@ -670,7 +682,7 @@ def _connectcad_cleanup_sheet(context, stage, intent_path, reserve, mutate):
     return dict(result, status="cleaned")
 
 
-def _connectcad_compare_reservation(db, identity, stage):
+def _connectcad_compare_reservation(db, identity, stage, check_payload=True):
     import json
 
     operation = identity["verb"]
@@ -684,7 +696,10 @@ def _connectcad_compare_reservation(db, identity, stage):
     payload = json.loads(current[3])
     if any(payload.get(key) != identity[key] for key in ("operation_id", "job_id", "verb", "document")):
         raise ValueError("The worksheet operation generation changed")
-    if stage is None:
+    if ((_connectcad_signal(payload) != _connectcad_signal(stage))
+            or ("signal" in payload) != ("signal" in stage)):
+        raise ValueError("The worksheet request differs from the durable reservation at signal")
+    if not check_payload:
         return
     keys = ("layer", "layer_uuid", "temporary_worksheet_name", "worksheet_name")
     if operation == "stage":
@@ -729,7 +744,7 @@ def _connectcad_sheet_mutation(operation, target, stage, intent_path):
         # Keep the generation stable through the drawing observation or write.
         with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=2)) as db:
             db.execute("BEGIN IMMEDIATE")
-            _connectcad_compare_reservation(db, identity, stage if check_payload else None)
+            _connectcad_compare_reservation(db, identity, stage, check_payload)
             if _connectcad_published_intent(operation, target, stage, intent_path) != identity:
                 raise ValueError("The worksheet execution intent changed during the operation")
             yield
@@ -763,6 +778,7 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
     """Run a document-pinned ConnectCAD worksheet operation inside Vectorworks."""
     if operation in ("stage", "cleanup"):
         return _connectcad_sheet_mutation(operation, target_document, stage, receipt_path)
+    _connectcad_signal(stage)
     pin = None if operation == "identify" else (stage.get("layer"), stage.get("layer_uuid"))
     context = _connectcad_context(target_document, pin)
     if operation == "identify":
@@ -784,7 +800,7 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
     if operation == "verify":
         circuit_uuid = _connectcad_verify_delta(stage, stage["authorization_census"], census)
     try:
-        pair = _connectcad_pair(stage["pair"])
+        pair = _connectcad_pair(stage["pair"], _connectcad_signal(stage))
         if operation != "inspect_pair" and any(pair[end] != stage[end] for end in pair):
             raise ValueError("A staged endpoint identity or name changed")
     except ConnectCADContextError:
@@ -841,7 +857,7 @@ def _connectcad_worksheet_cells(stage):
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,62}", value)):
             raise ValueError("Unsupported ConnectCAD worksheet literal in column %d" % column)
         row[column - 1] = value
-    row[2] = "???"
+    row[2] = _connectcad_signal(stage)
     row[3] = "1"
     return _CONNECTCAD_WORKSHEET_HEADER + (tuple(row),)
 
@@ -883,7 +899,7 @@ def _connectcad_verify_delta(stage, baseline, current):
     candidate = current[uuid]
     if candidate["layer"] != stage["layer"]:
         raise ConnectCADDeltaError("The new circuit layer changed")
-    expected = {"Number": stage["circuit_number"], "Signal": "???"}
+    expected = {"Number": stage["circuit_number"], "Signal": _connectcad_signal(stage)}
     # Live attached controls have empty internal ID strings and a count of one
     # at each end. Shape-derived controls can carry the same endpoint names.
     for end, prefix in (("source", "Src"), ("destination", "Dst")):

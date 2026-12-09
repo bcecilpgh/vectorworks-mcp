@@ -475,7 +475,7 @@ def published_stage(tmp_path, saved_document, worksheet_stage, live_pair):
     intent = store.evidence_path(identifiers["stage_id"], identifiers["operation_id"], "intent")
     running = tmp_path / "jobs" / (job_id + ".running")
     running.write_text(json.dumps({"id": job_id}))
-    payload = dict(identifiers, revision=prepared["revision"])
+    payload = dict(identifiers, revision=prepared["revision"], signal="???")
     return store, target, payload, intent
 
 
@@ -835,3 +835,209 @@ def test_connectcad_definitively_refuses_blocked_create_wrapper(staged_writes, m
     assert "opens a dialog" in response["error"]
     assert store.observe(store.get(payload["stage_id"])).outcome == response
     api.CreateWS.assert_not_called()
+
+
+def _stored_signal(store, stage_id, signal="HDMI", absent=False):
+    # Seed actual historical rows; application transitions must never retrofit signal.
+    with store._connection(write=True) as db:
+        row = db.execute("SELECT payload FROM stages WHERE stage_id=?", (stage_id,)).fetchone()
+        payload = json.loads(row["payload"])
+        if absent:
+            payload.pop("signal", None)
+        else:
+            payload["signal"] = signal
+        db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(payload), stage_id))
+
+
+def _hdmi_profiles(profiles):
+    for sockets in profiles.values():
+        for socket in sockets:
+            socket["signal"] = "HDMI"
+
+
+@pytest.mark.parametrize("wrong", ["first", "second"])
+def test_hdmi_pair_rejects_mismatched_live_signal(worksheet_stage, live_pair, circuit_census, monkeypatch, wrong):
+    api, target, _names, profiles = live_pair
+    _hdmi_profiles(profiles)
+    profiles[wrong][0]["signal"] = "???"
+    worksheet_stage["signal"] = "HDMI"
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: circuit_census[0])
+    with pytest.raises(ValueError, match="signal HDMI"):
+        vwlib.connectcad_circuit_job("inspect_pair", target, worksheet_stage)
+    api.CreateWS.assert_not_called()
+
+
+def test_hdmi_request_signal_must_match_reservation_before_drawing(staged_writes):
+    api, target, payload, intent, store, _resource = staged_writes
+    # Both sockets and the durable request remain ???. Only the bound request differs.
+    payload["signal"] = "HDMI"
+    api.ForEachObject.reset_mock()
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert "durable reservation" in response["error"]
+    api.ForEachObject.assert_not_called()
+    api.CreateWS.assert_not_called()
+
+
+@pytest.mark.parametrize("probe", ["GetWSCellFormula", "GetWSCellString", "both"])
+def test_hdmi_worksheet_signal_readback_is_independent(worksheet_stage, worksheet_vs, captured_worksheet, probe):
+    worksheet_stage["signal"] = "HDMI"
+    assert vwlib._connectcad_worksheet_cells(worksheet_stage)[3][2] == "HDMI"
+    # Independently captured sheet data, with only the signal independently seeded.
+    for name in ("GetWSCellFormula", "GetWSCellString"):
+        wrong = probe in (name, "both")
+        getattr(worksheet_vs, name).side_effect = (
+            lambda _h, row, col, wrong=wrong: ("???" if wrong else "HDMI")
+            if (row, col) == (4, 3) else captured_worksheet[row - 1][col - 1]
+        )
+    with pytest.raises(ValueError, match="row 4, column 3"):
+        vwlib._connectcad_check_worksheet(worksheet_stage)
+
+
+def test_hdmi_delta_rejects_wrong_circuit_signal(worksheet_stage, circuit_census):
+    worksheet_stage["signal"] = "HDMI"
+    baseline, current = circuit_census
+    with pytest.raises(vwlib.ConnectCADDeltaError, match="Signal"):
+        vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
+    current["worksheet-id"]["fields"]["Signal"] = "HDMI"
+    assert vwlib._connectcad_verify_delta(worksheet_stage, baseline, current) == "worksheet-id"
+    worksheet_stage["circuit_uuid"] = "worksheet-id"
+    assert vwlib._connectcad_verify_delta(worksheet_stage, baseline, current) == "worksheet-id"
+    current["worksheet-id"]["fields"]["Signal"] = "???"
+    with pytest.raises(vwlib.ConnectCADDeltaError, match="Signal"):
+        vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
+
+
+def test_hdmi_stage_authorization_and_live_signal_drift(staged_writes, live_pair):
+    api, target, payload, intent, store, resource = staged_writes
+    payload["signal"] = "HDMI"
+    _stored_signal(store, payload["stage_id"])
+    _hdmi_profiles(live_pair[3])
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert response["status"] == "ready"
+    assert response["signal"] == "HDMI"
+    assert resource["cells"][(4, 3)] == "HDMI"
+    ready = dict(payload, worksheet_uuid="sheet-id", staging_census=response["staging_census"])
+    assert vwlib.connectcad_circuit_job("authorize", target, ready)["authorization_census"] == response["staging_census"]
+    live_pair[3]["first"][0]["signal"] = "???"
+    with pytest.raises(ValueError, match="signal HDMI"):
+        vwlib.connectcad_circuit_job("authorize", target, ready)
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_bound_staging_requires_exact_signal_presence_before_drawing(staged_writes, absent):
+    api, target, payload, intent, store, _resource = staged_writes
+    if absent:
+        _stored_signal(store, payload["stage_id"], absent=True)
+        payload["signal"] = "???"
+    else:
+        payload.pop("signal", None)
+    api.GetFName.reset_mock()
+    response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert "durable reservation" in response["error"]
+    api.GetFName.assert_not_called()
+    api.CreateWS.assert_not_called()
+
+
+def _prepare_cleanup(store, payload, ready):
+    bound = store.get(payload["stage_id"])
+    operation = uuid4().hex
+    cleaning = store.transition(bound["stage_id"], connectcad_stage.generation(bound), {
+        "phase": "cleaning", "verb": "cleanup", "operation_id": operation,
+        "job_id": None, "prepared_job_id": None, "previous_phase": "ready",
+        "worksheet_uuid": ready["worksheet_uuid"], "ownership_operation_id": payload["operation_id"],
+        "ownership_job_id": bound["job_id"],
+    })
+    hooks = store.publication_hooks(cleaning)
+    job_id = "00000000000000000012-33-000003"
+    hooks["before_prepare"](job_id)
+    prepared = store.get(bound["stage_id"])
+    hooks["before_publish"](job_id)
+    (store.root / "jobs" / (job_id + ".running")).write_text(json.dumps({"id": job_id}))
+    intent = store.evidence_path(bound["stage_id"], operation, "intent")
+    return prepared, intent
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_bound_cleanup_requires_exact_signal_presence_before_drawing(staged_writes, absent):
+    api, target, payload, intent, store, _resource = staged_writes
+    if absent:
+        _stored_signal(store, payload["stage_id"], absent=True)
+        payload.pop("signal")
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert ready["status"] == "ready"
+    cleanup, cleaning_intent = _prepare_cleanup(store, payload, ready)
+    if absent:
+        cleanup["signal"] = "???"
+    else:
+        cleanup.pop("signal")
+    api.GetFName.reset_mock()
+    response = vwlib.connectcad_circuit_job("cleanup", target, cleanup, str(cleaning_intent))
+    assert "durable reservation" in response["error"]
+    api.GetFName.assert_not_called()
+    api.DelObject.assert_not_called()
+
+
+def test_legacy_cleanup_ignores_endpoint_signal_drift_and_preserves_census(staged_writes, live_pair, monkeypatch):
+    api, target, payload, intent, store, resource = staged_writes
+    _stored_signal(store, payload["stage_id"], absent=True)
+    payload.pop("signal")
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert ready["status"] == "ready"
+    assert "signal" not in ready
+    assert "signal" not in store.observe(store.get(payload["stage_id"])).owned
+    cleanup, cleaning_intent = _prepare_cleanup(store, payload, ready)
+    _hdmi_profiles(live_pair[3])
+    census = vwlib._connectcad_census()
+    snapshot = json.loads(json.dumps(census))
+    monkeypatch.setattr(vwlib, "_connectcad_pair", lambda *_args: pytest.fail("Cleanup inspected endpoints"))
+    response = vwlib.connectcad_circuit_job("cleanup", target, cleanup, str(cleaning_intent))
+    assert response["status"] == "cleaned"
+    assert "signal" not in response
+    assert "signal" not in store.get(payload["stage_id"])
+    assert vwlib._connectcad_census() == snapshot
+    assert resource["name"] is None
+    api.DelObject.assert_called_once_with("sheet")
+
+
+@pytest.mark.parametrize("malformed", [None, "", "SDI"])
+def test_embedded_malformed_reserved_signal_is_not_legacy(staged_writes, malformed):
+    api, target, payload, intent, store, _resource = staged_writes
+    _stored_signal(store, payload["stage_id"], signal=malformed)
+    result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert "signal" in result["error"]
+    api.CreateWS.assert_not_called()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_hdmi_verify_rejects_live_signal_drift_after_exact_delta(
+    worksheet_stage, live_pair, circuit_census, monkeypatch, replay,
+):
+    _api, target, _names, profiles = live_pair
+    worksheet_stage["signal"] = "HDMI"
+    _hdmi_profiles(profiles)
+    baseline, current = circuit_census
+    current["worksheet-id"]["fields"]["Signal"] = "HDMI"
+    worksheet_stage["authorization_census"] = baseline
+    if replay:
+        worksheet_stage["circuit_uuid"] = "worksheet-id"
+    for end in ("source", "destination"):
+        worksheet_stage[end].update(worksheet_stage["pair"][end])
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: current)
+    assert vwlib.connectcad_circuit_job("verify", target, worksheet_stage)["circuit_uuid"] == "worksheet-id"
+    profiles["first"][0]["signal"] = "???"
+    with pytest.raises(vwlib.ConnectCADDeltaError, match="signal HDMI"):
+        vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
+
+
+def test_hdmi_authorization_refuses_worksheet_signal_drift(staged_writes, live_pair):
+    _api, target, payload, intent, store, resource = staged_writes
+    payload["signal"] = "HDMI"
+    _stored_signal(store, payload["stage_id"])
+    _hdmi_profiles(live_pair[3])
+    ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
+    assert ready["status"] == "ready"
+    resource["cells"][(4, 3)] = "???"
+    with pytest.raises(ValueError, match="row 4, column 3"):
+        vwlib.connectcad_circuit_job("authorize", target, dict(
+            payload, worksheet_uuid="sheet-id", staging_census=ready["staging_census"],
+        ))

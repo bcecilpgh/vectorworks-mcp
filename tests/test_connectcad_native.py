@@ -22,8 +22,8 @@ from vwmcp.connectcad_stage import StageBusy, StageError, StageStore, generation
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the native launcher uses POSIX locks")
 
 
-@pytest.fixture
-def prepared(tmp_path):
+@pytest.fixture(params=["???", "HDMI", None], ids=["explicit-unknown", "hdmi", "legacy"])
+def prepared(tmp_path, request):
     drawing = tmp_path / "Schematic.vwx"
     drawing.touch()
     store = StageStore(tmp_path / "bridge's home")
@@ -31,6 +31,7 @@ def prepared(tmp_path):
             "destination": {"device_uuid": "destination-id", "socket_uuid": "in-id"}}
     stage = store.reserve_stage({"name": drawing.name, "path": str(drawing.resolve())}, pair, {
         "stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage",
+        "signal": request.param or "???",
         "layer": "Design Layer-1", "circuit_number": "MCP-002",
         "layer_uuid": str(uuid4()),
         "worksheet_name": "MCP Circuit Worksheet", "worksheet_uuid": "worksheet-id",
@@ -38,6 +39,11 @@ def prepared(tmp_path):
         "destination": dict(pair["destination"], device="Destination", socket="In"),
         "staging_census": {}, "authorization_census": {},
     })["stage"]
+    if request.param is None:
+        with store._connection(write=True) as db:
+            stage.pop("signal")
+            db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(stage), stage["stage_id"]))
+        stage = store.get(stage["stage_id"])
     launch = uuid4().hex
     with store.operation_lock(launch):
         staged = store.transition(stage["stage_id"], generation(stage), {
@@ -90,8 +96,8 @@ def api(monkeypatch, prepared):
 
     fields = {"source": {"name": "Source", "type": "VideoDA"},
               "destination": {"name": "Destination", "type": "VideoDA"},
-              "in": {"name": "In", "type": "IN", "signal": "???"},
-              "out": {"name": "Out", "type": "OUT", "signal": "???"}}
+              "in": {"name": "In", "type": "IN", "signal": stage.get("signal", "???")},
+              "out": {"name": "Out", "type": "OUT", "signal": stage.get("signal", "???")}}
     api.GetRField.side_effect = lambda h, _record, field: fields[h].get(field, "")
 
     def visit(callback, criteria):
@@ -154,7 +160,7 @@ def test_authorized_script_is_inert_in_bridge_context(prepared, api, monkeypatch
     api.DoMenuTextByName.assert_not_called()
 
 
-@pytest.mark.parametrize("drift", ["path", "layer", "same name layer", "endpoint", "worksheet", "census"])
+@pytest.mark.parametrize("drift", ["path", "layer", "same name layer", "endpoint", "signal", "worksheet", "worksheet signal", "census"])
 def test_live_preflight_refuses_context_drift_without_invoking(prepared, api, tmp_path, drift):
     store, staged, script, invoked = prepared
     stage = _authorize(store, staged)
@@ -174,8 +180,18 @@ def test_live_preflight_refuses_context_drift_without_invoking(prepared, api, tm
     elif drift == "endpoint":
         find = api.GetObjectUuid.side_effect
         api.GetObjectUuid.side_effect = lambda h: "replacement-id" if h == "source" else find(h)
+    elif drift == "signal":
+        read = api.GetRField.side_effect
+        api.GetRField.side_effect = lambda h, record, field: (
+            "SDI" if h == "out" and field == "signal" else read(h, record, field)
+        )
     elif drift == "worksheet":
         api.GetWSRowColumnCount.return_value = (4, 23)
+    elif drift == "worksheet signal":
+        cell = api.GetWSCellString.side_effect
+        api.GetWSCellString.side_effect = lambda h, row, column: (
+            "SDI" if (row, column) == (4, 3) else cell(h, row, column)
+        )
     else:
         api.FLayer.return_value = "referenced"
         api.IsLayerReferenced.return_value = (True, "external.vwx")
@@ -255,7 +271,8 @@ def test_invocation_holds_shared_lock_and_commits_return_without_replay(prepared
                              "pid": os.getpid(), "state": "invoking", "document": stage["document"],
                              "layer": stage["layer"], "layer_uuid": stage["layer_uuid"],
                              "worksheet_name": stage["worksheet_name"],
-                             "worksheet_uuid": stage["worksheet_uuid"]}
+                             "worksheet_uuid": stage["worksheet_uuid"],
+                             **({"signal": stage["signal"]} if "signal" in stage else {})}
             assert not _terminal(invoked).exists()
             with pytest.raises(StageBusy), store.operation_lock(stage["operation_id"]):
                 pytest.fail("verification entered while the picker was running")
@@ -295,7 +312,7 @@ def test_missing_return_never_replays_and_only_missing_pid_is_orphaned(prepared,
 
 
 @pytest.mark.parametrize("change", ["unreadable", "wrong_pid", "wrong_revision", "wrong_worksheet",
-                                    "missing_claim", "refused_and_invoked", "public_claim"])
+                                    "missing_claim", "refused_and_invoked", "public_claim", "wrong_signal", "missing_signal"])
 def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
     store, staged, script, invoked = prepared
     stage = _authorize(store, staged)
@@ -311,6 +328,14 @@ def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
         terminal.write_text(json.dumps(dict(receipt, revision=float(receipt["revision"]))))
     elif change == "wrong_worksheet":
         terminal.write_text(json.dumps(dict(receipt, worksheet_uuid="changed")))
+    elif change == "wrong_signal":
+        terminal.write_text(json.dumps(dict(receipt, signal="???" if stage.get("signal") == "HDMI" else "HDMI")))
+    elif change == "missing_signal":
+        if "signal" in receipt:
+            receipt.pop("signal")
+        else:
+            receipt["signal"] = "???"
+        terminal.write_text(json.dumps(receipt))
     elif change == "missing_claim":
         invoked.unlink()
     elif change == "refused_and_invoked":
@@ -320,3 +345,34 @@ def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
     assert picker_evidence(store, stage) == "unresolved"
     runpy.run_path(str(script))
     api.DoMenuTextByName.assert_called_once_with("Make Connections from List", 0)
+
+
+@pytest.mark.parametrize("signal", ["???", "HDMI"])
+def test_native_identity_carries_only_explicit_valid_signal(prepared, signal):
+    from vwmcp.connectcad_native_job import _picker_identity
+    _store, staged, _script, _invoked = prepared
+    stage = dict(staged, launch_revision=staged["revision"] + 1, signal=signal)
+    identity = _picker_identity(stage)
+    assert identity["signal"] == signal
+    stage.pop("signal")
+    legacy = _picker_identity(stage)
+    assert "signal" not in legacy
+    assert identity == dict(legacy, signal=signal)
+    for malformed in (None, "", "SDI"):
+        with pytest.raises(ValueError, match="signal"):
+            _picker_identity(dict(stage, signal=malformed))
+
+
+@pytest.mark.parametrize("signal", [None, "", "SDI"])
+def test_native_malformed_persisted_signal_cannot_launch_or_create_claim(prepared, api, signal):
+    store, staged, script, invoked = prepared
+    stage = _authorize(store, staged)
+    with sqlite3.connect(store.database) as db:
+        stage["signal"] = signal
+        db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(stage), stage["stage_id"]))
+    runpy.run_path(str(script))
+    api.DoMenuTextByName.assert_not_called()
+    api.GetFName.assert_not_called()
+    assert not invoked.exists()
+    assert not _terminal(invoked).exists()
+    assert picker_evidence(store, stage) == "unresolved"

@@ -36,6 +36,7 @@ def legacy_stage(tmp_path, document):
         payload = json.loads(row["payload"])
         payload.pop("preparation_receipt_version")
         payload.pop("prepared_job_id")
+        payload.pop("signal", None)
         db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(payload), stage["stage_id"]))
     return store, store.get(stage["stage_id"])
 
@@ -623,3 +624,53 @@ def test_settlement_rechecks_the_evidence_used_for_its_patch(tmp_path, document,
             store.settle(stage, {"phase": "unresolved"}, expected_evidence=initial)
         assert store.get(stage["stage_id"]) == stage
         assert marker.is_file()
+
+
+@pytest.mark.parametrize("signal", [None, "", "SDI", 1])
+def test_reservation_rejects_invalid_signal_before_insert(tmp_path, document, signal):
+    store = stages.StageStore(tmp_path / "bridge")
+    with pytest.raises(stages.StageError, match="signal"):
+        store.reserve_stage(document, pair(), dict(intent(), signal=signal))
+    assert store.active(document["path"]) is None
+
+
+@pytest.mark.parametrize("signal", ["???", "HDMI"])
+def test_signal_is_explicit_durable_and_immutable(tmp_path, document, signal):
+    store = stages.StageStore(tmp_path / "bridge")
+    row = store.reserve_stage(document, pair(), dict(intent(), signal=signal))["stage"]
+    assert row["signal"] == signal
+    reopened = stages.StageStore(store.root)
+    assert reopened.get(row["stage_id"]) == row
+    assert reopened.reserve_stage(document, pair(), dict(intent(), signal=signal))["stage"] == row
+    with pytest.raises(stages.StageBusy, match="signal"):
+        reopened.reserve_stage(document, pair(), dict(intent(), signal="HDMI" if signal == "???" else "???"))
+    for value in (signal, None, "SDI"):
+        with pytest.raises(stages.StageError, match="identity"):
+            reopened.transition(row["stage_id"], stages.generation(row), {"signal": value})
+        assert reopened.get(row["stage_id"]) == row
+
+
+def test_new_default_is_explicit_but_legacy_transition_preserves_absence(legacy_stage, document):
+    store, row = legacy_stage
+    assert "signal" not in row
+    with pytest.raises(stages.StageError, match="identity"):
+        store.transition(row["stage_id"], stages.generation(row), {"signal": "???"})
+    assert store.get(row["stage_id"]) == row
+    assert store.reserve_stage(document, row["pair"], intent())["stage"] == row
+    updated = store.transition(row["stage_id"], stages.generation(row), {"phase": "ready"})
+    assert "signal" not in updated
+    store.transition(updated["stage_id"], stages.generation(updated), {"phase": "cleaned"})
+    assert store.reserve_stage(document, pair(), intent())["stage"]["signal"] == "???"
+
+
+@pytest.mark.parametrize("signal", [None, "", "SDI"])
+def test_malformed_stored_signal_fails_read(tmp_path, document, signal):
+    store = stages.StageStore(tmp_path / "bridge")
+    row = store.reserve_stage(document, pair(), intent())["stage"]
+    with store._connection(write=True) as db:
+        row["signal"] = signal
+        db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(row), row["stage_id"]))
+    with pytest.raises(stages.StageError, match="signal"):
+        store.get(row["stage_id"])
+    with pytest.raises(stages.StageError, match="signal"):
+        store.active(document["path"])

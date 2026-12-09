@@ -68,6 +68,11 @@ def _picker_identity(stage):
         if not isinstance(value, str) or not value:
             raise ValueError("Invalid native picker " + key)
         identity[key] = value
+    if "signal" in stage:
+        value = stage["signal"]
+        if not isinstance(value, str) or value not in ("???", "HDMI"):
+            raise ValueError("Unsupported native picker signal; expected ??? or HDMI")
+        identity["signal"] = value
     return identity
 
 

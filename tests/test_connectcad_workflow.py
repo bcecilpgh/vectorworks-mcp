@@ -31,7 +31,7 @@ def rig(tmp_path, monkeypatch):
     fixture = SimpleNamespace(
         target=target, store=store, bridge=bridge, pair=pair, census=census, calls=calls_made,
         picker="unlaunched", fault=None, circuit=None, mutate_hook=None, read_hook=None,
-        layer_uuid=str(uuid4()), mutation_layer_uuid=None,
+        layer_uuid=str(uuid4()), mutation_layer_uuid=None, outcome_hook=None, payloads=[],
     )
 
     def call_result(used_bridge, name, **job):
@@ -41,6 +41,7 @@ def rig(tmp_path, monkeypatch):
         assert job["target_document"] == target
         assert job["document"] == {"name": drawing.name}
         calls_made.append(operation)
+        fixture.payloads.append((operation, dict(job["stage"])))
         result = {"document": target, "layer": layer, "layer_uuid": fixture.layer_uuid}
         if name == "connectcad_workflow_read":
             if fixture.read_hook is not None:
@@ -64,6 +65,8 @@ def rig(tmp_path, monkeypatch):
         stage = store.get(job["stage"]["stage_id"])
         identity = evidence_identity(stage)
         result.update(worksheet_uuid=worksheet_uuid, worksheet_name=stage["worksheet_name"])
+        if "signal" in stage:
+            result["signal"] = stage["signal"]
         if fixture.mutation_layer_uuid is not None:
             result["layer_uuid"] = fixture.mutation_layer_uuid
         if operation == "stage":
@@ -76,6 +79,8 @@ def rig(tmp_path, monkeypatch):
             result.update(status="cleaned")
         if fixture.mutate_hook is not None:
             fixture.mutate_hook(stage)
+        if fixture.outcome_hook is not None:
+            fixture.outcome_hook(result)
         write_evidence(store.evidence_path(stage["stage_id"], stage["operation_id"], "terminal"),
                        dict(identity, outcome=result))
         return {"ok": True, "value": result}
@@ -85,8 +90,8 @@ def rig(tmp_path, monkeypatch):
         assert store.get(stage)["revision"] + 1 == revision
         return paths
 
-    def stage():
-        return workflow.stage_circuit(bridge, StageStore(store.root), str(drawing), pair)
+    def stage(signal="???"):
+        return workflow.stage_circuit(bridge, StageStore(store.root), str(drawing), pair, signal)
 
     def action(stage_id, verb, token=None, outcome="unobserved"):
         return workflow.circuit_stage_action(bridge, StageStore(store.root), stage_id, verb, token, outcome)
@@ -230,6 +235,11 @@ def historical_receipt(rig):
             "layer": "Design Layer-1", "worksheet_name": "Historical Worksheet",
             "temporary_worksheet_name": "Historical Temporary Worksheet",
         })["stage"]
+        with rig.store._connection(write=True) as db:
+            historical = dict(staged)
+            historical.pop("signal")
+            db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(historical), staged["stage_id"]))
+        staged = rig.store.get(staged["stage_id"])
         job_id = "00000000000000000099-1-000000"
         if verb == "cleanup":
             staged = rig.store.transition(staged["stage_id"], generation(staged), {
@@ -613,3 +623,112 @@ def test_duplicate_while_publisher_waits_uses_durable_stage_without_new_jobs(rig
         finally:
             release.set()
         assert sender.result(timeout=3)["stage_id"] == duplicate["stage_id"]
+
+
+@pytest.mark.parametrize("signal", [None, "", "SDI"])
+def test_requested_signal_rejected_before_bridge_or_store(rig, signal):
+    with pytest.raises(workflow.StageError, match="signal"):
+        workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair, signal)
+    assert rig.calls == []
+    assert not rig.store.root.exists()
+
+
+@pytest.mark.parametrize("signal", ["???", "HDMI"])
+def test_signal_round_trips_admission_publication_reopen_authorization_and_cleanup(rig, signal):
+    response = workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair, signal)
+    assert response["status"] == "ready"
+    assert response["signal"] == signal
+    stage = StageStore(rig.store.root).get(response["stage_id"])
+    assert stage["pair"] == rig.pair
+    assert stage["signal"] == signal
+    before = list(rig.calls)
+    assert workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair, signal) == response
+    conflict = workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair,
+                                      "HDMI" if signal == "???" else "???")
+    assert conflict["status"] == "stage_busy"
+    assert "signal" in conflict["error"]
+    assert rig.calls == before
+    assert rig.store.get(stage["stage_id"]) == stage
+    authorized = rig.action(stage["stage_id"], "authorize", str(uuid4()))
+    assert authorized["status"] == "authorized"
+    assert authorized["signal"] == signal
+    rig.action(stage["stage_id"], "verify", authorized["attempt_id"], "cancelled_before_submit")
+    assert rig.action(stage["stage_id"], "cleanup")["signal"] == signal
+
+
+@pytest.mark.parametrize("action", ["stage", "cleanup"])
+@pytest.mark.parametrize("echo", ["missing", "wrong", "invalid"])
+def test_successful_mutation_requires_exact_raw_signal_echo_and_retains_evidence(rig, action, echo):
+    if action == "cleanup":
+        ready = rig.stage("HDMI")
+        assert ready["status"] == "ready"
+    def corrupt(result):
+        if echo == "missing":
+            result.pop("signal")
+        else:
+            result["signal"] = "???" if echo == "wrong" else None
+    rig.outcome_hook = corrupt
+    response = rig.stage("HDMI") if action == "stage" else rig.action(ready["stage_id"], "cleanup")
+    assert response["status"] == "unresolved"
+    assert "signal" in response["error"]
+    current = rig.store.get(response["stage_id"])
+    assert current["signal"] == "HDMI"
+    assert current["phase"] == ("staging" if action == "stage" else "cleaning")
+    assert current["operation_id"] and current["job_id"]
+    assert rig.store.observe(current).state == "terminal"
+    assert rig.store.evidence_path(current["stage_id"], current["operation_id"], "terminal").exists()
+
+
+def test_signal_in_every_coordinator_payload_and_unchanged_operation_identity(rig):
+    from vwmcp.connectcad_stage import PREPARATION_RECEIPT_VERSION
+    def during_mutation(stage):
+        assert stage["signal"] == "HDMI"
+        assert stage["preparation_receipt_version"] == PREPARATION_RECEIPT_VERSION
+        identity = evidence_identity(stage)
+        assert set(identity) == {"version", "stage_id", "operation_id", "verb", "job_id", "document"}
+        prepared = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "prepared")
+        assert json.loads(prepared.read_text()) == dict(identity, revision=stage["revision"] - 1)
+        intent = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "intent")
+        assert json.loads(intent.read_text()) == dict(identity, revision=stage["revision"])
+    rig.mutate_hook = during_mutation
+    ready = rig.stage("HDMI")
+    token = str(uuid4())
+    rig.action(ready["stage_id"], "authorize", token)
+    rig.action(ready["stage_id"], "verify", token, "cancelled_before_submit")
+    assert rig.action(ready["stage_id"], "cleanup")["status"] == "cleaned"
+    assert {operation for operation, _payload in rig.payloads} >= {"inspect_pair", "stage", "authorize", "verify", "cleanup"}
+    for operation, payload in rig.payloads:
+        if operation != "identify":
+            assert payload["signal"] == "HDMI"
+            assert payload["pair"] == rig.pair
+
+
+def test_legacy_retry_and_unresolved_owned_cleanup_keep_absent_signal(rig):
+    ready = rig.stage()
+    row = rig.store.get(ready["stage_id"])
+    with rig.store._connection(write=True) as db:
+        row.pop("signal")
+        db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(row), row["stage_id"]))
+    legacy = rig.store.get(row["stage_id"])
+    retry = rig.stage()
+    assert retry["stage_id"] == row["stage_id"]
+    assert "signal" not in retry
+    assert rig.stage("HDMI")["status"] == "stage_busy"
+    unresolved = rig.store.transition(row["stage_id"], generation(legacy), {"phase": "unresolved"})
+    cleaned = rig.action(row["stage_id"], "cleanup")
+    assert cleaned["status"] == "cleaned"
+    assert "signal" not in cleaned
+    assert "signal" not in rig.store.get(unresolved["stage_id"])
+    assert rig.calls[-2:] == ["inspect_sheet", "cleanup"]
+
+
+@pytest.mark.parametrize("verb", ["stage", "cleanup"])
+@pytest.mark.parametrize("signal", ["???", None])
+def test_legacy_success_echo_cannot_add_signal_field(rig, historical_receipt, verb, signal):
+    bound = historical_receipt(verb, "cleaned", signal=signal)
+    assert "signal" not in bound
+    response = rig.action(bound["stage_id"], "cleanup")
+    assert response["status"] == "unresolved"
+    assert "signal" in response["error"]
+    assert rig.store.get(bound["stage_id"]) == bound
+    assert rig.store.observe(bound).state == "terminal"
