@@ -63,7 +63,7 @@ def _picker_identity(stage):
         raise ValueError("Invalid native picker revision")
     identity = {"version": 1, "stage_id": stage["stage_id"], "launch_id": stage["operation_id"],
                 "revision": revision, "document": document}
-    for key in ("layer", "worksheet_name", "worksheet_uuid"):
+    for key in ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid"):
         value = stage[key]
         if not isinstance(value, str) or not value:
             raise ValueError("Invalid native picker " + key)

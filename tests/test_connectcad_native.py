@@ -32,6 +32,7 @@ def prepared(tmp_path):
     stage = store.reserve_stage({"name": drawing.name, "path": str(drawing.resolve())}, pair, {
         "stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage",
         "layer": "Design Layer-1", "circuit_number": "MCP-002",
+        "layer_uuid": str(uuid4()),
         "worksheet_name": "MCP Circuit Worksheet", "worksheet_uuid": "worksheet-id",
         "source": dict(pair["source"], device="Source", socket="Out"),
         "destination": dict(pair["destination"], device="Destination", socket="In"),
@@ -73,7 +74,7 @@ def api(monkeypatch, prepared):
     api.FLayer.return_value = None
 
     handles = {"source-id": "source", "destination-id": "destination", "in-id": "in",
-               "out-id": "out", "worksheet-id": "worksheet"}
+               "out-id": "out", "worksheet-id": "worksheet", stage["layer_uuid"]: "layer"}
     api.GetObjectByUuid.side_effect = handles.get
     api.GetObjectUuid.side_effect = {handle: uuid for uuid, handle in handles.items()}.get
     api.GetParent.return_value = api.GetLayer.return_value = "layer"
@@ -153,7 +154,7 @@ def test_authorized_script_is_inert_in_bridge_context(prepared, api, monkeypatch
     api.DoMenuTextByName.assert_not_called()
 
 
-@pytest.mark.parametrize("drift", ["path", "layer", "endpoint", "worksheet", "census"])
+@pytest.mark.parametrize("drift", ["path", "layer", "same name layer", "endpoint", "worksheet", "census"])
 def test_live_preflight_refuses_context_drift_without_invoking(prepared, api, tmp_path, drift):
     store, staged, script, invoked = prepared
     stage = _authorize(store, staged)
@@ -164,9 +165,15 @@ def test_live_preflight_refuses_context_drift_without_invoking(prepared, api, tm
         api.GetFPathName.return_value = str(other)
     elif drift == "layer":
         api.GetLName.return_value = "Other Layer"
+    elif drift == "same name layer":
+        layer = "replacement"
+        uuid = str(uuid4())
+        find = api.GetObjectUuid.side_effect
+        api.ActLayer.return_value = api.GetParent.return_value = api.GetLayer.return_value = layer
+        api.GetObjectUuid.side_effect = lambda h: uuid if h == layer else find(h)
     elif drift == "endpoint":
-        api.GetObjectUuid.side_effect = None
-        api.GetObjectUuid.return_value = "replacement-id"
+        find = api.GetObjectUuid.side_effect
+        api.GetObjectUuid.side_effect = lambda h: "replacement-id" if h == "source" else find(h)
     elif drift == "worksheet":
         api.GetWSRowColumnCount.return_value = (4, 23)
     else:
@@ -246,7 +253,8 @@ def test_invocation_holds_shared_lock_and_commits_return_without_replay(prepared
             assert claim == {"version": 1, "stage_id": stage["stage_id"],
                              "launch_id": stage["operation_id"], "revision": stage["revision"],
                              "pid": os.getpid(), "state": "invoking", "document": stage["document"],
-                             "layer": stage["layer"], "worksheet_name": stage["worksheet_name"],
+                             "layer": stage["layer"], "layer_uuid": stage["layer_uuid"],
+                             "worksheet_name": stage["worksheet_name"],
                              "worksheet_uuid": stage["worksheet_uuid"]}
             assert not _terminal(invoked).exists()
             with pytest.raises(StageBusy), store.operation_lock(stage["operation_id"]):

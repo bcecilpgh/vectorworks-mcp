@@ -29,6 +29,7 @@ def rig(tmp_path, monkeypatch):
     fixture = SimpleNamespace(
         target=target, store=store, bridge=bridge, pair=pair, census=census, calls=calls_made,
         picker="unlaunched", fault=None, circuit=None, mutate_hook=None, read_hook=None,
+        layer_uuid=str(uuid4()), mutation_layer_uuid=None,
     )
 
     def call_result(used_bridge, name, **job):
@@ -38,7 +39,7 @@ def rig(tmp_path, monkeypatch):
         assert job["target_document"] == target
         assert job["document"] == {"name": drawing.name}
         calls_made.append(operation)
-        result = {"document": target, "layer": layer}
+        result = {"document": target, "layer": layer, "layer_uuid": fixture.layer_uuid}
         if name == "connectcad_workflow_read":
             if fixture.read_hook is not None:
                 fixture.read_hook(operation)
@@ -61,6 +62,8 @@ def rig(tmp_path, monkeypatch):
         stage = store.get(job["stage"]["stage_id"])
         identity = evidence_identity(stage)
         result.update(worksheet_uuid=worksheet_uuid, worksheet_name=stage["worksheet_name"])
+        if fixture.mutation_layer_uuid is not None:
+            result["layer_uuid"] = fixture.mutation_layer_uuid
         if operation == "stage":
             result.update(status="ready", staging_census=census)
             owned = dict(identity, worksheet_uuid=worksheet_uuid,
@@ -102,9 +105,80 @@ def test_stage_rejects_relative_path_before_bridge_or_reservation(rig):
     assert not rig.store.root.exists()
 
 
+def test_stage_rejects_same_named_layer_change_between_admission_reads(rig):
+    def switch_layer(operation):
+        if operation == "identify":
+            rig.layer_uuid = str(uuid4())
+
+    rig.read_hook = switch_layer
+    result = rig.stage()
+    assert result["status"] == "invalid_request"
+    assert "different design layer identity" in result["error"]
+    assert rig.calls == ["identify", "inspect_pair"]
+    assert rig.store.active(rig.target["path"]) is None
+
+
+@pytest.mark.parametrize("action", ["stage", "cleanup"])
+def test_mutation_success_requires_result_from_the_pinned_layer(rig, action):
+    if action == "cleanup":
+        ready = rig.stage()
+        assert ready["status"] == "ready"
+    rig.mutation_layer_uuid = str(uuid4())
+    result = rig.stage() if action == "stage" else rig.action(ready["stage_id"], "cleanup")
+    assert result["status"] == "unresolved"
+    assert "pinned drawing and layer" in result["error"]
+    assert rig.store.active(rig.target["path"])["worksheet_uuid"] == result["worksheet_uuid"]
+
+
+def test_legacy_stage_remains_inspectable_and_unbound_recovery_is_local(rig):
+    staged = rig.store.reserve_stage(rig.target, rig.pair, {
+        "stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage", "layer": "Design Layer-1",
+    })["stage"]
+    identifier = staged["stage_id"]
+    assert rig.action(identifier, "status")["status"] == "pending_result"
+    assert rig.action(identifier, "cleanup")["status"] == "not_staged"
+    assert rig.calls == []
+
+
+def test_legacy_owned_stage_cannot_be_mutated_without_a_layer_pin(rig):
+    staged = rig.store.reserve_stage(rig.target, rig.pair, {
+        "stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage", "layer": "Design Layer-1",
+    })["stage"]
+    identifier = staged["stage_id"]
+    rig.store.transition(identifier, generation(staged), {
+        "phase": "ready", "operation_id": None, "verb": None, "worksheet_uuid": str(uuid4()),
+    })
+    assert rig.action(identifier, "status")["status"] == "ready"
+    for action in ("authorize", "cleanup"):
+        result = rig.action(identifier, action, str(uuid4()) if action == "authorize" else None)
+        assert result["status"] == "unresolved"
+        assert "lacks a pinned design layer identity" in result["error"]
+    assert rig.calls == []
+
+
+def test_explicit_reconciliation_distinguishes_malformed_evidence_from_pending(rig):
+    def interrupt_with_corrupt_result(stage):
+        path = rig.store.root / "results" / (stage["job_id"] + ".json")
+        path.parent.mkdir()
+        path.write_text("not a JSON result")
+        raise OSError("publisher interrupted")
+
+    rig.mutate_hook = interrupt_with_corrupt_result
+    interrupted = rig.stage()
+    assert interrupted["status"] == "unresolved"
+    identifier = interrupted["stage_id"]
+    before = rig.store.get(identifier)
+    result = rig.action(identifier, "cleanup")
+    assert result["status"] == "unresolved"
+    assert "evidence could not be reconciled" in result["error"]
+    assert rig.store.get(identifier) == before
+    assert rig.calls == ["identify", "inspect_pair", "stage"]
+
+
 def test_full_workflow_across_store_reopens_and_replay(rig):
     ready = rig.stage()
     assert ready["status"] == "ready"
+    assert ready["layer_uuid"] == rig.layer_uuid
     stage_id = ready["stage_id"]
     assert rig.store.get(stage_id)["staging_census"] == rig.census
     assert rig.stage() == ready
@@ -112,6 +186,7 @@ def test_full_workflow_across_store_reopens_and_replay(rig):
     token = str(uuid4())
     authorization = rig.action(stage_id, "authorize", token)
     assert authorization["status"] == "authorized"
+    assert authorization["layer_uuid"] == rig.layer_uuid
     assert authorization["attempt_id"] == token
     assert authorization["picker_script"].endswith(".py")
     for view in (rig.action(stage_id, "authorize", token), rig.action(stage_id, "status"), rig.stage()):

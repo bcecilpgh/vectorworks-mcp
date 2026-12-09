@@ -12,6 +12,9 @@ import vwmcp_bridge as embedded_bridge
 from vwmcp import calls, connectcad_stage, vwlib
 
 
+LAYER_UUID = "567b387a-0c77-4491-848f-71c58b1c7052"
+
+
 def test_schematic_delegates_one_read(monkeypatch):
     from vwmcp.tools import connectcad
 
@@ -53,6 +56,7 @@ def test_connectcad_can_be_hidden():
 def worksheet_stage():
     return {
         "layer": "Design Layer-1",
+        "layer_uuid": LAYER_UUID,
         "source": {"device": "VDA2", "socket": "OUT 1"},
         "destination": {"device": "VDA1", "socket": "IN"},
         "circuit_number": "MCP-002",
@@ -202,6 +206,8 @@ def saved_document(tmp_path, monkeypatch):
     api.ActLayer.return_value = "layer-handle"
     api.GetLName.return_value = "Design Layer-1"
     api.GetObjectVariableInt.return_value = 1
+    api.GetObjectUuid.return_value = LAYER_UUID
+    api.GetObjectByUuid.return_value = "layer-handle"
     monkeypatch.setattr(vwlib, "vs", api, raising=False)
     return api, {"name": drawing.name, "path": str(drawing)}
 
@@ -209,10 +215,10 @@ def saved_document(tmp_path, monkeypatch):
 def test_connectcad_identifies_saved_document_from_directory_path(saved_document):
     api, target = saved_document
     assert vwlib.connectcad_circuit_job("identify", target, {}) == {
-        "document": target, "layer": "Design Layer-1",
+        "document": target, "layer": "Design Layer-1", "layer_uuid": LAYER_UUID,
     }
     api.GetPref.assert_called_once_with(6756)
-    api.GetObjectByUuid.assert_not_called()
+    api.GetObjectByUuid.assert_called_once_with(LAYER_UUID)
 
 
 @pytest.mark.parametrize(("probe", "value", "message"), [
@@ -224,6 +230,8 @@ def test_connectcad_identifies_saved_document_from_directory_path(saved_document
     ("GetPref", True, "top-level"),
     ("GetPref", None, "top-level"),
     ("GetObjectVariableInt", 2, "design layer"),
+    ("GetObjectUuid", "", "layer UUID is unreadable"),
+    ("GetObjectUuid", "00000000-0000-0000-0000-000000000000", "layer UUID is unreadable"),
 ])
 def test_connectcad_rejects_context_before_object_reads(saved_document, probe, value, message):
     api, target = saved_document
@@ -251,6 +259,18 @@ def test_connectcad_rejects_layer_drift_before_worksheet_lookup(saved_document, 
     with pytest.raises(ValueError, match="active design layer"):
         vwlib.connectcad_circuit_job("inspect_sheet", target, worksheet_stage)
     api.GetObjectByUuid.assert_not_called()
+
+
+def test_connectcad_rejects_missing_or_unresolvable_layer_pin(saved_document, worksheet_stage):
+    api, target = saved_document
+    del worksheet_stage["layer_uuid"]
+    with pytest.raises(ValueError, match="lacks a pinned design layer UUID"):
+        vwlib.connectcad_circuit_job("inspect_sheet", target, worksheet_stage)
+    api.GetObjectByUuid.assert_not_called()
+    api.GetObjectByUuid.return_value = "other-layer-handle"
+    with pytest.raises(ValueError, match="UUID does not identify the active layer"):
+        vwlib.connectcad_circuit_job("identify", target, {})
+    api.GetObjectByUuid.assert_called_once_with(LAYER_UUID)
 
 
 def test_connectcad_census_keeps_hidden_and_grouped_records(monkeypatch):
@@ -319,7 +339,8 @@ def live_pair(saved_document, worksheet_stage, monkeypatch):
         "destination": {"device_uuid": "device-1", "socket_uuid": "in-socket"},
     }
     worksheet_stage["pair"] = pair
-    handles = {"device-1": "first", "device-2": "second", "in-socket": "in", "out-socket": "out"}
+    handles = {"device-1": "first", "device-2": "second", "in-socket": "in", "out-socket": "out",
+               LAYER_UUID: "layer-handle"}
     names = {"first": "VDA1", "second": "VDA2"}
     profiles = {
         "first": [{"uuid": "in-socket", "name": "IN", "type": "IN", "signal": "???"}],
@@ -438,7 +459,7 @@ def published_stage(tmp_path, saved_document, worksheet_stage, live_pair):
     _api, target = saved_document
     store = connectcad_stage.StageStore(tmp_path)
     identifiers = {"stage_id": uuid4().hex, "operation_id": uuid4().hex}
-    fields = dict(identifiers, verb="stage", layer=worksheet_stage["layer"],
+    fields = dict(identifiers, verb="stage", layer=worksheet_stage["layer"], layer_uuid=LAYER_UUID,
                   circuit_number=worksheet_stage["circuit_number"],
                   worksheet_name=worksheet_stage["worksheet_name"],
                   temporary_worksheet_name="MCP Temporary Worksheet")
@@ -616,7 +637,7 @@ def test_connectcad_stage_refuses_unproven_live_literals_before_writing(staged_w
     assert store.observe(store.get(payload["stage_id"])).owned is None
 
 
-@pytest.mark.parametrize("change", [None, "replacement", "receipt", "intent", "absent stale"])
+@pytest.mark.parametrize("change", [None, "replacement", "receipt", "intent", "absent stale", "same name layer"])
 def test_connectcad_cleanup_deletes_only_exact_owned_worksheet(staged_writes, change, monkeypatch):
     api, target, payload, intent, store, resource = staged_writes
     ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
@@ -647,6 +668,12 @@ def test_connectcad_cleanup_deletes_only_exact_owned_worksheet(staged_writes, ch
         connectcad_stage.write_evidence(owned, receipt)
     elif change == "intent":
         cleaning_intent.unlink()
+    elif change == "same name layer":
+        active = "different-layer-handle"
+        uuid = str(uuid4())
+        find = api.GetObjectUuid.side_effect
+        api.ActLayer.return_value = active
+        api.GetObjectUuid.side_effect = lambda h: uuid if h == active else find(h)
     elif change == "absent stale":
         resource["name"] = None
         confirm = vwlib._connectcad_confirm_owned_receipt
@@ -667,6 +694,8 @@ def test_connectcad_cleanup_deletes_only_exact_owned_worksheet(staged_writes, ch
         assert response["status"] == ("cleaned" if change is None else "unresolved")
         if change == "absent stale":
             assert "generation" in response["error"]
+        elif change == "same name layer":
+            assert "design layer UUID differs" in response["error"]
         assert store.observe(store.get(payload["stage_id"])).outcome == response
     if change is None:
         api.DelObject.assert_called_once_with("sheet")
@@ -758,9 +787,17 @@ def test_connectcad_invalid_context_gets_definitive_prewrite_receipt(staged_writ
     api.CreateWS.assert_not_called()
 
 
-def test_connectcad_refuses_same_generation_payload_different_from_store(staged_writes):
+@pytest.mark.parametrize("key", ["circuit_number", "layer_uuid"])
+def test_connectcad_refuses_same_generation_payload_different_from_store(staged_writes, key):
     api, target, payload, intent, _store, _resource = staged_writes
-    payload["circuit_number"] = "MCP-072"
+    if key == "circuit_number":
+        payload["circuit_number"] = "MCP-072"
+    else:
+        uuid = str(uuid4())
+        payload["layer_uuid"] = uuid
+        by_handle, by_uuid = api.GetObjectUuid.side_effect, api.GetObjectByUuid.side_effect
+        api.GetObjectUuid.side_effect = lambda h: uuid if h == "layer-handle" else by_handle(h)
+        api.GetObjectByUuid.side_effect = lambda u: "layer-handle" if u == uuid else by_uuid(u)
     result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
     assert result["status"] == "not_staged"
     assert "durable reservation" in result["error"]

@@ -47,7 +47,8 @@ via the "MCP Run Job" menu command.
 - For authorized ConnectCAD stages, open picker_script in Tools > Plug-ins >
   Run Script. Keep exclusive control of Vectorworks and keep bridge jobs
   idle until the picker closes. Check picker_receipt against the authorized
-  stage and exact worksheet selection before OK. Report the observed outcome
+  stage, including the layer and worksheet UUIDs, and confirm the exact
+  worksheet selection before OK. Report the observed outcome
   with the retained attempt ID to action="verify" after the picker closes.
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-

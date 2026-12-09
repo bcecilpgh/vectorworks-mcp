@@ -30,7 +30,7 @@ def _response(stage: dict, status: str | None = None, **details) -> dict:
     if status is None:
         status = {"verified": "verified_receipt", "staging": "pending_result",
                   "cleaning": "pending_result", "authorizing": "pending_result"}.get(phase, phase)
-    fields = ("layer", "worksheet_name", "worksheet_uuid", "circuit_number", "source", "destination")
+    fields = ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid", "circuit_number", "source", "destination")
     return {
         "status": status, "stage_id": stage["stage_id"],
         "document_path": document["path"], "document_name": document["name"],
@@ -49,12 +49,28 @@ def _selected_pair(pair: dict) -> dict:
 
 def _drawing_payload(stage: dict) -> dict:
     keys = (
-        "stage_id", "operation_id", "revision", "layer", "pair", "source", "destination",
+        "stage_id", "operation_id", "revision", "layer", "layer_uuid", "pair", "source", "destination",
         "worksheet_name", "temporary_worksheet_name", "worksheet_uuid", "circuit_number",
         "staging_census", "authorization_census", "circuit_uuid", "ownership_operation_id",
         "ownership_job_id",
     )
     return {key: stage[key] for key in keys if key in stage}
+
+
+def _has_layer_pin(payload: dict) -> bool:
+    name, value = payload.get("layer"), payload.get("layer_uuid")
+    if not isinstance(name, str) or not name or not isinstance(value, str):
+        return False
+    try:
+        token = UUID(value)
+    except ValueError:
+        return False
+    return token.int != 0 and str(token) == value
+
+
+def _matches_drawing_context(stage: dict, result: dict) -> bool:
+    return _has_layer_pin(stage) and all(result.get(key) == stage.get(key)
+                                         for key in ("document", "layer", "layer_uuid"))
 
 
 def _read(bridge: Bridge, operation: str, target: dict, stage: dict, receipt_path=None) -> dict:
@@ -72,6 +88,11 @@ def _read(bridge: Bridge, operation: str, target: dict, stage: dict, receipt_pat
         raise DrawingRefusal(result["read_failure"], result["error"])
     if result.get("document") != target:
         raise DrawingRefusal("context", "Vectorworks returned a different drawing identity")
+    if operation == "identify":
+        if not _has_layer_pin(result):
+            raise DrawingRefusal("context", "Vectorworks returned an unreadable design layer identity")
+    elif not _matches_drawing_context(dict(stage, document=target), result):
+        raise DrawingRefusal("context", "Vectorworks returned a different design layer identity")
     return result
 
 
@@ -93,13 +114,17 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
     if evidence.state == "never_ran":
         if stage["job_id"] is None:
             return stage
-        return store.settle(stage, {"phase": "not_staged" if verb == "stage" else stage["previous_phase"]})
+        phase = "not_staged" if verb == "stage" else stage["previous_phase"]
+        return store.settle(stage, {"phase": phase}, expected_evidence=evidence)
     if evidence.state not in {"terminal", "quiescent"}:
         return stage
 
     outcome = evidence.outcome or {}
     status = outcome.get("status")
     patch = {"phase": "unresolved", "operation_error": outcome.get("error")}
+    if status in ("ready", "cleaned") and not _matches_drawing_context(stage, outcome):
+        patch["operation_error"] = "The worksheet result lacks the pinned drawing and layer identity"
+        status = None
     if verb == "stage":
         patch.update(_owned_patch(stage, evidence.owned))
         owned = "worksheet_uuid" in patch
@@ -115,7 +140,7 @@ def _settle_mutation(store: StageStore, stage: dict) -> dict:
     elif (status == "cleaned" and outcome.get("worksheet_uuid") == stage.get("worksheet_uuid")
           and outcome.get("worksheet_name") == stage["worksheet_name"]):
         patch["phase"] = "cleaned"
-    return store.settle(stage, patch)
+    return store.settle(stage, patch, expected_evidence=evidence)
 
 
 def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
@@ -135,12 +160,12 @@ def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
         return _response(current)
     if current["job_id"] is None:
         # The synchronous publisher exited before binding, so queue publication was impossible.
-        final = "not_staged" if stage["verb"] == "stage" else stage["previous_phase"]
-        current = store.transition(stage["stage_id"], generation(current), {
-            "phase": final, "operation_id": None, "verb": None,
-        })
+        current = store.revoke_unbound(current) or current
     else:
-        current = _settle_mutation(store, current)
+        try:
+            current = _settle_mutation(store, current)
+        except StageConflict as exc:
+            return _response(store.get(stage["stage_id"]), "stage_busy", error=str(exc))
     if current["operation_id"] == operation:
         return _response(current, "unresolved", error=error or "The worksheet job is still unresolved")
     message = current.get("operation_error") or error
@@ -162,7 +187,7 @@ def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: 
             target = {"path": key, "name": key.rsplit("/", 1)[-1]}
             try:
                 context = _read(bridge, "identify", target, {})
-                resolved = _read(bridge, "inspect_pair", target, {"pair": selected, "layer": context["layer"]})
+                resolved = _read(bridge, "inspect_pair", target, dict(context, pair=selected))
             except DrawingRefusal as exc:
                 return {"status": "invalid_request", "error": str(exc), "document_path": key}
 
@@ -170,7 +195,7 @@ def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: 
             publishing.enter_context(store.operation_lock(operation))
             reservation = store.reserve_stage(target, selected, {
                 "stage_id": stage_id, "operation_id": operation, "verb": "stage",
-                "layer": resolved["layer"], "source": resolved["source"],
+                "layer": context["layer"], "layer_uuid": context["layer_uuid"], "source": resolved["source"],
                 "destination": resolved["destination"],
                 "temporary_worksheet_name": "MCP Pending " + stage_id,
                 "worksheet_name": "MCP ConnectCAD " + stage_id,
@@ -343,10 +368,14 @@ def circuit_stage_action(bridge: Bridge, store: StageStore, stage_id: str, actio
         return _response(stage, "invalid_request", error="Unknown native picker outcome")
     token = attempt_token(attempt_id) if attempt_id is not None else None
     try:
+        if action != "verify" and (action == "cleanup" or stage.get("verb") == "stage"):
+            stage = _reconcile(bridge, store, stage)
+            if stage.get("verb") in ("stage", "cleanup") and store.observe(stage).state == "unresolved":
+                return _response(stage, "unresolved", error="The worksheet operation evidence could not be reconciled")
+        if stage["phase"] not in ("cleaned", "not_staged") and not _has_layer_pin(stage):
+            return _response(stage, "unresolved", error="The stage lacks a pinned design layer identity")
         if action == "verify":
             return _verify(bridge, store, stage, token, picker_outcome)
-        if action == "cleanup" or stage.get("verb") == "stage":
-            stage = _reconcile(bridge, store, stage)
         if action == "authorize":
             return _authorize(bridge, store, stage, token)
         return _cleanup(bridge, store, stage)

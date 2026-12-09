@@ -77,7 +77,8 @@ def vw_connectcad_circuit_stage(
     dismissal. Open the returned picker_script in Tools > Plug-ins > Run
     Script. Before OK, confirm the exact worksheet_name is selected and the
     version 1 receipt at picker_receipt has state invoking and matches the
-    stage, script launch ID, saved drawing, layer, and worksheet name and UUID.
+    stage, script launch ID, saved drawing, and the layer and worksheet names
+    and UUIDs.
     Keep bridge jobs idle while the picker is open. After dismissal, verify
     with the retained attempt_id and observed outcome. An unobserved outcome
     leaves the attempt reserved. An unchanged, confirmed cancellation can

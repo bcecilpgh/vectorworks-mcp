@@ -159,6 +159,45 @@ def test_retained_owned_and_terminal_receipts_survive_missing_raw_result(tmp_pat
     assert store.observe(stage).state == "unresolved"
 
 
+@pytest.mark.parametrize("publish_after", [1, 2])
+def test_concurrent_receipt_publication_preserves_terminal_outcome_and_ownership(
+        tmp_path, document, monkeypatch, publish_after):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    hooks = store.publication_hooks(stage)
+    job_id = "00000000000000000001-1-000000"
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    stage = store.get(stage["stage_id"])
+    identity = stages.evidence_identity(stage)
+    owned_path = store.evidence_path(stage["stage_id"], stage["operation_id"], "owned")
+    terminal_path = store.evidence_path(stage["stage_id"], stage["operation_id"], "terminal")
+    raw_path = root / "results" / f"{job_id}.json"
+    raw_path.parent.mkdir()
+    owned = {**identity, "worksheet_uuid": "ws-a", "worksheet_name": "Temp"}
+    outcome = {"status": "ready", "worksheet_uuid": "ws-a"}
+    read_evidence = stages._read_evidence
+    receipt_reads = 0
+
+    def read_during_publication(path):
+        nonlocal receipt_reads
+        value = read_evidence(path)
+        if path in (owned_path, terminal_path, raw_path):
+            receipt_reads += 1
+            if receipt_reads == publish_after:
+                stages.write_evidence(owned_path, owned)
+                stages.write_evidence(terminal_path, {**identity, "outcome": outcome})
+                stages.write_evidence(raw_path, {"id": job_id, "ok": True, "value": outcome})
+        return value
+
+    monkeypatch.setattr(stages, "_read_evidence", read_during_publication)
+    evidence = store.observe(stage)
+    if evidence.state == "pending":
+        evidence = store.observe(stage)
+    assert evidence == stages.JobEvidence("terminal", owned, outcome)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
 def test_abandoned_bound_prepared_job_can_be_withdrawn_but_live_owner_cannot(tmp_path, document):
     root = tmp_path / "bridge"
@@ -188,13 +227,55 @@ def test_abandoned_unbound_stage_releases_slot_and_revokes_old_callback(tmp_path
     stage = store.reserve_stage(document, pair(), intent())["stage"]
     hooks = store.publication_hooks(stage)
     job_id = "00000000000000000001-1-000000"
-    hooks["before_prepare"](job_id)
     bridge = Bridge(root, trigger=lambda: None)
+    bridge.jobs.mkdir()
+    own_marker = protected_job_marker(root, job_id)
+    prepared = bridge.jobs / f"{job_id}.tmp"
+    other_job_id = "00000000000000000002-1-000000"
+    other_marker = protected_job_marker(root, other_job_id)
+    other_prepared = bridge.jobs / f"{other_job_id}.tmp"
+    with store.operation_lock(stage["operation_id"]):
+        hooks["before_prepare"](job_id)
+        prepared.write_text(json.dumps({"id": job_id}))
+        other_prepared.write_text(json.dumps({"id": other_job_id}))
+        stages.write_evidence(other_marker, stages.evidence_identity({
+            **stage, "job_id": other_job_id, "operation_id": uuid4().hex,
+        }))
+        assert store.withdraw_abandoned(bridge, stage).state == "pending"
+        assert own_marker.is_file()
+
     assert store.withdraw_abandoned(bridge, stage).state == "never_ran"
     assert stages.StageStore(root).get(stage["stage_id"])["phase"] == "not_staged"
     assert stages.StageStore(root).reserve_stage(document, pair(2), intent())["created"]
     with pytest.raises(stages.StageConflict):
         hooks["before_publish"](job_id)
+    assert not own_marker.exists()
+    assert prepared.is_file()  # Retiring the marker leaves actual cleanup to housekeeping.
+    assert other_marker.is_file()
+    assert bridge.housekeep(now=prepared.stat().st_mtime + 7200) == 1
+    assert not prepared.exists()
+    assert other_prepared.is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="worksheet operation locks are POSIX")
+@pytest.mark.parametrize("artifact", ["jobs/{job}.json", "jobs/{job}.running", "results/{job}.json"])
+def test_revoking_unbound_operation_retains_marker_for_contradictory_publication(
+        tmp_path, document, artifact):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    job_id = "00000000000000000001-1-000000"
+    sensitive = root / artifact.format(job=job_id)
+    sensitive.parent.mkdir(parents=True)
+
+    with store.operation_lock(stage["operation_id"]):
+        store.publication_hooks(stage)["before_prepare"](job_id)
+        sensitive.write_text(json.dumps({"id": job_id}))
+        settled = store.revoke_unbound(stage)
+
+    assert settled["phase"] == "not_staged"
+    assert protected_job_marker(root, job_id).is_file()
+    assert sensitive.is_file()
 
 
 def test_publication_requires_exact_marker_before_binding(tmp_path, document):
@@ -217,12 +298,48 @@ def test_only_settled_operation_releases_job_protection(tmp_path, document):
     stage = store.get(stage["stage_id"])
     marker = protected_job_marker(root, job_id)
     with pytest.raises(stages.StageConflict):
-        store.settle(stage, {"phase": "not_staged"})
+        store.settle(stage, {"phase": "not_staged"}, expected_evidence=store.observe(stage))
     assert marker.is_file()
     cancelled = root / "jobs" / f"{job_id}.cancelled"
     cancelled.parent.mkdir()
     cancelled.write_text(json.dumps({"id": job_id}))
-    result = store.settle(stage, {"phase": "not_staged"})
+    result = store.settle(stage, {"phase": "not_staged"}, expected_evidence=store.observe(stage))
     assert result["last_mutation"] == "never_ran"
     assert not marker.exists()
     assert result["job_id"] is None and result["operation_id"] is None
+
+
+@pytest.mark.parametrize("receipt_first", [True, False])
+def test_settlement_rechecks_the_evidence_used_for_its_patch(tmp_path, document, receipt_first):
+    root = tmp_path / "bridge"
+    store = stages.StageStore(root)
+    stage = store.reserve_stage(document, pair(), intent())["stage"]
+    hooks = store.publication_hooks(stage)
+    job_id = "00000000000000000001-1-000000"
+    hooks["before_prepare"](job_id)
+    hooks["before_publish"](job_id)
+    stage = store.get(stage["stage_id"])
+    identity = stages.evidence_identity(stage)
+    outcome = {"status": "ready", "worksheet_uuid": "ws-a"}
+    terminal_path = store.evidence_path(stage["stage_id"], stage["operation_id"], "terminal")
+    raw_path = root / "results" / f"{job_id}.json"
+    raw_path.parent.mkdir()
+    receipts = [(terminal_path, {**identity, "outcome": outcome}),
+                (raw_path, {"id": job_id, "ok": True, "value": outcome})]
+    first, second = receipts if receipt_first else receipts[::-1]
+    stages.write_evidence(*first)
+    initial = store.observe(stage)
+    assert initial.state == ("terminal" if receipt_first else "quiescent")
+    stages.write_evidence(*second)
+    assert store.observe(stage).state == "terminal"
+
+    marker = protected_job_marker(root, job_id)
+    if receipt_first:
+        result = store.settle(stage, {"phase": "ready"}, expected_evidence=initial)
+        assert result["phase"] == "ready"
+        assert not marker.exists()
+    else:
+        with pytest.raises(stages.StageConflict):
+            store.settle(stage, {"phase": "unresolved"}, expected_evidence=initial)
+        assert store.get(stage["stage_id"]) == stage
+        assert marker.is_file()

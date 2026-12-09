@@ -210,9 +210,10 @@ The native picker still opens through **Run Script** in either trigger mode.
    local file at `picker_receipt`. Confirm its `version` is `1`, its `state`
    is `invoking`, and its `launch_id` matches the ID in the
    `<launch_id>.picker.py` filename. Match the receipt's `stage_id`,
-   `document.path`, `document.name`, `layer`, `worksheet_name`, and
-   `worksheet_uuid` to the authorization. Cancel if the receipt is missing,
-   a value differs, or the selection cannot be confirmed.
+   `document.path`, `document.name`, `layer`, `layer_uuid`,
+   `worksheet_name`, and `worksheet_uuid` to the authorization. Cancel if
+   the receipt is missing, a value differs, or the selection cannot be
+   confirmed.
 5. Once the picker is closed and the original attempt can no longer submit,
    call `action="verify"` with the original `attempt_id`. Use
    `picker_outcome="submitted"` if the operator clicked **OK**. Use

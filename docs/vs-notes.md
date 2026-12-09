@@ -1166,3 +1166,8 @@ reverted; both censuses ended at their baselines.
   found it and the guard refused all three. A grouped Device with a
   `vda2` name also blocked staging. These controls did not invoke the
   native picker. The circuit census still contained the original circuit.
+- On another disposable drawing, the original design layer's UUID survived
+  a rename and resolved back to the same layer handle. A replacement layer
+  resolved under the original display name with a different UUID. The public
+  cleanup action refused that layer, then removed the owned worksheet after
+  the original layer was restored. The original circuit remained in place.

@@ -303,9 +303,10 @@ class ConnectCADDeltaError(ValueError):
     """The circuit delta contradicts the reserved operation."""
 
 
-def _connectcad_context(target_document, expected_layer=None):
+def _connectcad_context(target_document, layer_pin=None):
     import sys
     from pathlib import Path
+    from uuid import UUID
 
     if sys.platform != "darwin" or tuple(vs.GetVersionEx()) != (31, 7, 0, 1, 879357):
         raise ConnectCADContextError("ConnectCAD worksheet operations require the measured macOS build")
@@ -330,9 +331,24 @@ def _connectcad_context(target_document, expected_layer=None):
     if _is_nil(layer) or vs.GetObjectVariableInt(layer, 154) != 1:
         raise ConnectCADContextError("An active design layer is required")
     layer_name = _str(vs.GetLName(layer))
-    if not layer_name or (expected_layer is not None and layer_name != expected_layer):
+    if not layer_name or (layer_pin is not None and layer_name != layer_pin[0]):
         raise ConnectCADContextError("The active design layer differs from the pinned layer")
-    return {"document": {"name": name, "path": path}, "layer": layer_name}
+    try:
+        raw_uuid = h_uuid(layer)
+        layer_uuid = UUID(raw_uuid)
+        if not layer_uuid.int:
+            raise ValueError("nil UUID")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ConnectCADContextError("The active design layer UUID is unreadable") from exc
+    layer_uuid = str(layer_uuid)
+    if layer_pin is not None:
+        if not layer_pin[1]:
+            raise ConnectCADContextError("The stage lacks a pinned design layer UUID")
+        if layer_uuid != layer_pin[1]:
+            raise ConnectCADContextError("The active design layer UUID differs from the pinned layer UUID")
+    if str(vs.GetObjectByUuid(raw_uuid)) != str(layer):
+        raise ConnectCADContextError("The active design layer UUID does not identify the active layer")
+    return {"document": {"name": name, "path": path}, "layer": layer_name, "layer_uuid": layer_uuid}
 
 
 def _connectcad_census():
@@ -670,7 +686,7 @@ def _connectcad_compare_reservation(db, identity, stage):
         raise ValueError("The worksheet operation generation changed")
     if stage is None:
         return
-    keys = ("layer", "temporary_worksheet_name", "worksheet_name")
+    keys = ("layer", "layer_uuid", "temporary_worksheet_name", "worksheet_name")
     if operation == "stage":
         keys += ("pair", "source", "destination", "circuit_number")
     else:
@@ -729,7 +745,7 @@ def _connectcad_sheet_mutation(operation, target, stage, intent_path):
 
         with reserve(check_payload=False):
             pass
-        context = _connectcad_context(target, stage["layer"])
+        context = _connectcad_context(target, (stage.get("layer"), stage.get("layer_uuid")))
         names = ("CreateWS", "SetWSCellFormula", "SetName", "DelObject") if operation == "stage" else ("DelObject",)
         _connectcad_require_checked_writers(names)
     except Exception as exc:
@@ -747,7 +763,8 @@ def connectcad_circuit_job(operation, target_document, stage, receipt_path=None)
     """Run a document-pinned ConnectCAD worksheet operation inside Vectorworks."""
     if operation in ("stage", "cleanup"):
         return _connectcad_sheet_mutation(operation, target_document, stage, receipt_path)
-    context = _connectcad_context(target_document, stage.get("layer"))
+    pin = None if operation == "identify" else (stage.get("layer"), stage.get("layer_uuid"))
+    context = _connectcad_context(target_document, pin)
     if operation == "identify":
         return context
     if operation == "inspect_sheet":
