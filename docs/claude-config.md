@@ -99,7 +99,9 @@ Use a saved drawing on the pinned active design layer in top-level editing
 context, on macOS Vectorworks 2026 Update 7 (build 879357). Generic and VideoDA
 Devices are supported; referenced layers, viewports, External devices and
 unclassified plug-in objects remain refused anywhere in the drawing.
-Native acceptance of the public LINE workflow is pending.
+On December 10, 2026, the public LINE workflow verified the same attached
+circuit through the extracted MCPB and an independent wheel server. The
+circuit persisted after save and reopen. [LINE native verification details](vs-notes.md#public-line-workflow-2026-12-10)
 
 New stages persist their immutable requested signal. Only a legacy missing
 key means `???`; explicit null, empty or unsupported values are invalid.

@@ -223,8 +223,13 @@ server environment and restart the session to hide the entire group.
 The public HDMI workflow passed native attachment and save/reopen checks on
 a disposable drawing. The HDMI bundle was installed in Claude Desktop and
 checked over direct MCP from the installed runtime. The Claude chat check
-hit the usage limit before tool execution. Native acceptance of the public
-LINE workflow is pending.
+hit the usage limit before tool execution.
+
+On December 10, 2026, the public LINE workflow added one attached circuit
+in a disposable drawing. Verification through the extracted MCPB and an
+independent wheel server returned the same circuit UUID. Saving and reopening
+preserved that UUID and the original circuit records. The staging worksheet
+was absent. [LINE native verification details](docs/vs-notes.md#public-line-workflow-2026-12-10)
 
 If Apple Events cannot reach Vectorworks, select `manual` under **Vectorworks
 job trigger** in the extension settings or set `VWMCP_TRIGGER=manual` in a

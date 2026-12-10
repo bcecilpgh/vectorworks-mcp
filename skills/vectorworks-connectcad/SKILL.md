@@ -84,8 +84,10 @@ scope, and signal pair.
 Omit `signal` for `???`, or request `signal="HDMI"` or `signal="LINE"`
 explicitly. Both live sockets must exactly match that signal. The tool
 never changes sockets. HDMI has attached-circuit and save/reopen evidence
-on a disposable control drawing. Native acceptance of the public LINE
-workflow is pending. New stages persist the immutable requested signal
+on a disposable control drawing. On December 10, 2026, the public LINE
+workflow also verified one attached circuit through both the extracted MCPB
+and an independent wheel server. The circuit persisted after save and reopen.
+New stages persist the immutable requested signal
 and return it to the operator. Only a missing key on a legacy stage means
 `???`. Explicit null, empty or unsupported stored values refuse.
 The same pending pair and signal returns its existing stage; another signal

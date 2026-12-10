@@ -376,8 +376,9 @@ Distribution:
 - [~] ConnectCAD: schematic inventory, bounded recorded-signal tracing through
       the exact same IO socket, socket-bearing library Device placement, and
       one-circuit worksheet creation with `???`, explicit `HDMI`, or explicit
-      `LINE` are implemented. Native acceptance of the public LINE workflow
-      is pending.
+      `LINE` are implemented. On 2026-12-10 the public LINE workflow passed
+      native verification and save/reopen on a disposable drawing.
+      [Public LINE results](docs/vs-notes.md#public-line-workflow-2026-12-10)
       Broader circuit creation scope and device-internal routing remain future work.
 - [ ] Stretch from the original brief: Vision/MVR export, GDTF fixture mapping.
 
