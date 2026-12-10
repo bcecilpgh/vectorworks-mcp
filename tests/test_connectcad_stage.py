@@ -669,7 +669,11 @@ def test_settlement_rechecks_the_evidence_used_for_its_patch(tmp_path, document,
         assert marker.is_file()
 
 
-@pytest.mark.parametrize("signal", [None, "", "SDI", 1])
+def test_stage_signal_admits_explicit_line():
+    assert stages.stage_signal({"signal": "LINE"}) == "LINE"
+
+
+@pytest.mark.parametrize("signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_reservation_rejects_invalid_signal_before_insert(tmp_path, document, signal):
     store = stages.StageStore(tmp_path / "bridge")
     with pytest.raises(stages.StageError, match="signal"):
@@ -677,17 +681,22 @@ def test_reservation_rejects_invalid_signal_before_insert(tmp_path, document, si
     assert store.active(document["path"]) is None
 
 
-@pytest.mark.parametrize("signal", ["???", "HDMI"])
+@pytest.mark.parametrize("signal", ["???", "HDMI", "LINE"])
 def test_signal_is_explicit_durable_and_immutable(tmp_path, document, signal):
     store = stages.StageStore(tmp_path / "bridge")
     row = store.reserve_stage(document, pair(), dict(intent(), signal=signal))["stage"]
     assert row["signal"] == signal
     reopened = stages.StageStore(store.root)
     assert reopened.get(row["stage_id"]) == row
-    assert reopened.reserve_stage(document, pair(), dict(intent(), signal=signal))["stage"] == row
-    with pytest.raises(stages.StageBusy, match="signal"):
-        reopened.reserve_stage(document, pair(), dict(intent(), signal="HDMI" if signal == "???" else "???"))
-    for value in (signal, None, "SDI"):
+    assert reopened.reserve_stage(document, pair(), dict(intent(), signal=signal)) == {
+        "created": False, "stage": row,
+    }
+    for other in ("???", "HDMI", "LINE"):
+        if other != signal:
+            with pytest.raises(stages.StageBusy, match="signal"):
+                reopened.reserve_stage(document, pair(), dict(intent(), signal=other))
+            assert reopened.get(row["stage_id"]) == row
+    for value in ("???", "HDMI", "LINE", None, "SDI"):
         with pytest.raises(stages.StageError, match="identity"):
             reopened.transition(row["stage_id"], stages.generation(row), {"signal": value})
         assert reopened.get(row["stage_id"]) == row
@@ -700,13 +709,17 @@ def test_new_default_is_explicit_but_legacy_transition_preserves_absence(legacy_
         store.transition(row["stage_id"], stages.generation(row), {"signal": "???"})
     assert store.get(row["stage_id"]) == row
     assert store.reserve_stage(document, row["pair"], intent())["stage"] == row
+    for other in ("HDMI", "LINE"):
+        with pytest.raises(stages.StageBusy, match="signal"):
+            store.reserve_stage(document, row["pair"], dict(intent(), signal=other))
+        assert store.get(row["stage_id"]) == row
     updated = store.transition(row["stage_id"], stages.generation(row), {"phase": "ready"})
     assert "signal" not in updated
     store.transition(updated["stage_id"], stages.generation(updated), {"phase": "cleaned"})
     assert store.reserve_stage(document, pair(), intent())["stage"]["signal"] == "???"
 
 
-@pytest.mark.parametrize("signal", [None, "", "SDI"])
+@pytest.mark.parametrize("signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_malformed_stored_signal_fails_read(tmp_path, document, signal):
     store = stages.StageStore(tmp_path / "bridge")
     row = store.reserve_stage(document, pair(), intent())["stage"]

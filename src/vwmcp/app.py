@@ -46,10 +46,12 @@ via the "MCP Run Job" menu command.
   owned worksheet and leaves the circuit in the drawing.
 - For authorized ConnectCAD stages, open picker_script in Tools > Plug-ins >
   Run Script. Keep exclusive control of Vectorworks and keep bridge jobs
-  idle until the picker closes. Check picker_receipt against the authorized
-  stage, including the layer and worksheet UUIDs, and confirm the exact
-  worksheet selection before OK. Report the observed outcome
-  with the retained attempt ID to action="verify" after the picker closes.
+  idle until the picker closes. Follow the complete pre-OK checklist in
+  vw_connectcad_circuit_stage, including obtaining the expected launch ID
+  and authorized revision before opening the picker. Cancel if the complete
+  comparison cannot be performed or if any check fails. After the picker
+  closes, report the observed outcome with the retained attempt ID to
+  action="verify".
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-
   compatible. Use vw_vs_lookup to find vs.* functions and signatures.

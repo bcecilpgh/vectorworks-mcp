@@ -4,8 +4,10 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal, get_type_hints
 from uuid import UUID, uuid4
 
 import pytest
@@ -992,22 +994,26 @@ def test_explicit_reconciliation_distinguishes_malformed_evidence_from_pending(r
     assert rig.calls == ["identify", "inspect_pair", "stage"]
 
 
-def test_full_workflow_across_store_reopens_and_replay(rig):
-    ready = rig.stage()
+@pytest.mark.parametrize("signal", ["???", "LINE"])
+def test_full_workflow_across_store_reopens_and_replay(rig, signal):
+    ready = rig.stage(signal)
     assert ready["status"] == "ready"
+    assert ready["signal"] == signal
     assert ready["layer_uuid"] == rig.layer_uuid
     stage_id = ready["stage_id"]
     assert rig.store.get(stage_id)["staging_census"] == rig.census
-    assert rig.stage() == ready
+    assert rig.stage(signal) == ready
     assert rig.calls == ["identify", "inspect_pair", "stage"]
     token = str(uuid4())
     authorization = rig.action(stage_id, "authorize", token)
     assert authorization["status"] == "authorized"
+    assert authorization["signal"] == signal
     assert authorization["layer_uuid"] == rig.layer_uuid
     assert authorization["attempt_id"] == token
     assert authorization["picker_script"].endswith(".py")
-    for view in (rig.action(stage_id, "authorize", token), rig.action(stage_id, "status"), rig.stage()):
+    for view in (rig.action(stage_id, "authorize", token), rig.action(stage_id, "status"), rig.stage(signal)):
         assert view["status"] == "authorized"
+        assert view["signal"] == signal
         assert {"attempt_id", "picker_script", "picker_receipt"}.isdisjoint(view)
     assert rig.action(stage_id, "cleanup")["status"] == "authorized"
 
@@ -1015,15 +1021,25 @@ def test_full_workflow_across_store_reopens_and_replay(rig):
     rig.circuit = str(uuid4())
     verified = rig.action(stage_id, "verify", token, "submitted")
     assert verified["status"] == "verified"
+    assert verified["signal"] == signal
     assert verified["circuit_uuid"] == rig.circuit
-    assert rig.action(stage_id, "status")["status"] == "verified_receipt"
-    assert rig.action(stage_id, "verify", token)["status"] == "verified"
+    status = rig.action(stage_id, "status")
+    assert status["status"] == "verified_receipt"
+    assert status["signal"] == signal
+    replay = rig.action(stage_id, "verify", token)
+    assert replay["status"] == "verified"
+    assert replay["signal"] == signal
+    assert replay["circuit_uuid"] == verified["circuit_uuid"]
     assert rig.action(stage_id, "verify", token, "cancelled_before_submit")["status"] == "invalid_request"
     rig.fault = {"read_failure": "delta", "error": "The verified circuit is missing"}
-    assert rig.action(stage_id, "verify", token)["status"] == "drift"
+    drift = rig.action(stage_id, "verify", token)
+    assert drift["status"] == "drift"
+    assert drift["signal"] == signal
     rig.fault = None
-    assert rig.action(stage_id, "cleanup")["status"] == "cleaned"
-    new = rig.stage()
+    cleaned = rig.action(stage_id, "cleanup")
+    assert cleaned["status"] == "cleaned"
+    assert cleaned["signal"] == signal
+    new = rig.stage(signal)
     assert new["stage_id"] != stage_id
     before = len(rig.calls)
     assert rig.action(stage_id, "cleanup")["status"] == "cleaned"
@@ -1229,7 +1245,12 @@ def test_duplicate_while_publisher_waits_uses_durable_stage_without_new_jobs(rig
         assert sender.result(timeout=3)["stage_id"] == duplicate["stage_id"]
 
 
-@pytest.mark.parametrize("signal", [None, "", "SDI"])
+def test_stage_circuit_signal_annotation_and_default():
+    assert get_type_hints(workflow.stage_circuit)["signal"] == Literal["???", "HDMI", "LINE"]
+    assert signature(workflow.stage_circuit).parameters["signal"].default == "???"
+
+
+@pytest.mark.parametrize("signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_requested_signal_rejected_before_bridge_or_store(rig, signal):
     with pytest.raises(workflow.StageError, match="signal"):
         workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair, signal)
@@ -1237,7 +1258,7 @@ def test_requested_signal_rejected_before_bridge_or_store(rig, signal):
     assert not rig.store.root.exists()
 
 
-@pytest.mark.parametrize("signal", ["???", "HDMI"])
+@pytest.mark.parametrize("signal", ["???", "HDMI", "LINE"])
 def test_signal_round_trips_admission_publication_reopen_authorization_and_cleanup(rig, signal):
     response = workflow.stage_circuit(rig.bridge, rig.store, rig.target["path"], rig.pair, signal)
     assert response["status"] == "ready"
@@ -1262,31 +1283,34 @@ def test_signal_round_trips_admission_publication_reopen_authorization_and_clean
 
 @pytest.mark.parametrize("action", ["stage", "cleanup"])
 @pytest.mark.parametrize("echo", ["missing", "wrong", "invalid"])
-def test_successful_mutation_requires_exact_raw_signal_echo_and_retains_evidence(rig, action, echo):
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_successful_mutation_requires_exact_raw_signal_echo_and_retains_evidence(rig, action, echo, signal):
     if action == "cleanup":
-        ready = rig.stage("HDMI")
+        ready = rig.stage(signal)
         assert ready["status"] == "ready"
+
     def corrupt(result):
         if echo == "missing":
             result.pop("signal")
         else:
             result["signal"] = "???" if echo == "wrong" else None
     rig.outcome_hook = corrupt
-    response = rig.stage("HDMI") if action == "stage" else rig.action(ready["stage_id"], "cleanup")
+    response = rig.stage(signal) if action == "stage" else rig.action(ready["stage_id"], "cleanup")
     assert response["status"] == "unresolved"
     assert "signal" in response["error"]
     current = rig.store.get(response["stage_id"])
-    assert current["signal"] == "HDMI"
+    assert current["signal"] == signal
     assert current["phase"] == ("staging" if action == "stage" else "cleaning")
     assert current["operation_id"] and current["job_id"]
     assert rig.store.observe(current).state == "terminal"
     assert rig.store.evidence_path(current["stage_id"], current["operation_id"], "terminal").exists()
 
 
-def test_signal_in_every_coordinator_payload_and_unchanged_operation_identity(rig):
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_signal_in_every_coordinator_payload_and_unchanged_operation_identity(rig, signal):
     from vwmcp.connectcad_stage import PREPARATION_RECEIPT_VERSION
     def during_mutation(stage):
-        assert stage["signal"] == "HDMI"
+        assert stage["signal"] == signal
         assert stage["preparation_receipt_version"] == PREPARATION_RECEIPT_VERSION
         identity = evidence_identity(stage)
         assert set(identity) == {"version", "stage_id", "operation_id", "verb", "job_id", "document"}
@@ -1295,7 +1319,7 @@ def test_signal_in_every_coordinator_payload_and_unchanged_operation_identity(ri
         intent = rig.store.evidence_path(stage["stage_id"], stage["operation_id"], "intent")
         assert json.loads(intent.read_text()) == dict(identity, revision=stage["revision"])
     rig.mutate_hook = during_mutation
-    ready = rig.stage("HDMI")
+    ready = rig.stage(signal)
     token = str(uuid4())
     rig.action(ready["stage_id"], "authorize", token)
     rig.action(ready["stage_id"], "verify", token, "cancelled_before_submit")
@@ -1303,7 +1327,7 @@ def test_signal_in_every_coordinator_payload_and_unchanged_operation_identity(ri
     assert {operation for operation, _payload in rig.payloads} >= {"inspect_pair", "stage", "authorize", "verify", "cleanup"}
     for operation, payload in rig.payloads:
         if operation != "identify":
-            assert payload["signal"] == "HDMI"
+            assert payload["signal"] == signal
             assert payload["pair"] == rig.pair
 
 
@@ -1317,13 +1341,23 @@ def test_legacy_retry_and_unresolved_owned_cleanup_keep_absent_signal(rig):
     retry = rig.stage()
     assert retry["stage_id"] == row["stage_id"]
     assert "signal" not in retry
-    assert rig.stage("HDMI")["status"] == "stage_busy"
+    for other in ("HDMI", "LINE"):
+        conflict = rig.stage(other)
+        assert conflict["status"] == "stage_busy"
+        assert "signal" in conflict["error"]
+        assert "signal" not in conflict
+        assert rig.store.get(row["stage_id"]) == legacy
     unresolved = rig.store.transition(row["stage_id"], generation(legacy), {"phase": "unresolved"})
     cleaned = rig.action(row["stage_id"], "cleanup")
     assert cleaned["status"] == "cleaned"
     assert "signal" not in cleaned
     assert "signal" not in rig.store.get(unresolved["stage_id"])
     assert rig.calls[-2:] == ["inspect_sheet", "cleanup"]
+    for operation, payload in rig.payloads[-2:]:
+        assert "signal" not in payload, operation
+    with rig.store._connection() as db:
+        payload = db.execute("SELECT payload FROM stages WHERE stage_id=?", (row["stage_id"],)).fetchone()[0]
+        assert "signal" not in json.loads(payload)
 
 
 @pytest.mark.parametrize("verb", ["stage", "cleanup"])

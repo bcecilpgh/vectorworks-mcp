@@ -83,6 +83,12 @@ def test_connectcad_static_worksheet_matches_capture(worksheet_stage, captured_w
     assert vwlib._connectcad_worksheet_cells(worksheet_stage) == captured_worksheet
 
 
+def test_embedded_signal_admits_explicit_line(worksheet_stage):
+    line_stage = dict(worksheet_stage, signal="LINE")
+    assert vwlib._connectcad_signal(line_stage) == "LINE"
+    assert vwlib._connectcad_worksheet_cells(line_stage)[3][2] == "LINE"
+
+
 @pytest.mark.parametrize("name", ["=1+1", "0012", "1E2", " VDA2", "VDA2 ", "VDA\n2"])
 def test_connectcad_worksheet_refuses_names_outside_literal_range(worksheet_stage, name):
     worksheet_stage["source"]["device"] = name
@@ -849,20 +855,24 @@ def _stored_signal(store, stage_id, signal="HDMI", absent=False):
         db.execute("UPDATE stages SET payload=? WHERE stage_id=?", (json.dumps(payload), stage_id))
 
 
-def _hdmi_profiles(profiles):
+def _set_profile_signal(profiles, signal):
     for sockets in profiles.values():
         for socket in sockets:
-            socket["signal"] = "HDMI"
+            socket["signal"] = signal
 
 
 @pytest.mark.parametrize("wrong", ["first", "second"])
-def test_hdmi_pair_rejects_mismatched_live_signal(worksheet_stage, live_pair, circuit_census, monkeypatch, wrong):
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_pair_rejects_mismatched_live_signal(worksheet_stage, live_pair, circuit_census, monkeypatch, wrong, signal):
     api, target, _names, profiles = live_pair
-    _hdmi_profiles(profiles)
-    profiles[wrong][0]["signal"] = "???"
-    worksheet_stage["signal"] = "HDMI"
+    _set_profile_signal(profiles, signal)
+    worksheet_stage["signal"] = signal
     monkeypatch.setattr(vwlib, "_connectcad_census", lambda: circuit_census[0])
-    with pytest.raises(ValueError, match="signal HDMI"):
+    result = vwlib.connectcad_circuit_job("inspect_pair", target, worksheet_stage)
+    assert result["source"]["socket"] == "OUT 1"
+    assert result["destination"]["socket"] == "IN"
+    profiles[wrong][0]["signal"] = "???"
+    with pytest.raises(ValueError, match=f"signal {signal}"):
         vwlib.connectcad_circuit_job("inspect_pair", target, worksheet_stage)
     api.CreateWS.assert_not_called()
 
@@ -878,27 +888,32 @@ def test_hdmi_request_signal_must_match_reservation_before_drawing(staged_writes
     api.CreateWS.assert_not_called()
 
 
-@pytest.mark.parametrize("probe", ["GetWSCellFormula", "GetWSCellString", "both"])
-def test_hdmi_worksheet_signal_readback_is_independent(worksheet_stage, worksheet_vs, captured_worksheet, probe):
-    worksheet_stage["signal"] = "HDMI"
-    assert vwlib._connectcad_worksheet_cells(worksheet_stage)[3][2] == "HDMI"
-    # Independently captured sheet data, with only the signal independently seeded.
+@pytest.mark.parametrize("probe", [None, "GetWSCellFormula", "GetWSCellString", "both"])
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_worksheet_signal_readback_is_independent(worksheet_stage, worksheet_vs, captured_worksheet, probe, signal):
+    worksheet_stage["signal"] = signal
+    assert vwlib._connectcad_worksheet_cells(worksheet_stage)[3][2] == signal
+    # Seed the readback using captured sheet data and the expected signal.
     for name in ("GetWSCellFormula", "GetWSCellString"):
         wrong = probe in (name, "both")
         getattr(worksheet_vs, name).side_effect = (
-            lambda _h, row, col, wrong=wrong: ("???" if wrong else "HDMI")
+            lambda _h, row, col, wrong=wrong: ("???" if wrong else signal)
             if (row, col) == (4, 3) else captured_worksheet[row - 1][col - 1]
         )
-    with pytest.raises(ValueError, match="row 4, column 3"):
-        vwlib._connectcad_check_worksheet(worksheet_stage)
+    if probe is None:
+        assert vwlib._connectcad_check_worksheet(worksheet_stage) == "sheet-handle"
+    else:
+        with pytest.raises(ValueError, match="row 4, column 3"):
+            vwlib._connectcad_check_worksheet(worksheet_stage)
 
 
-def test_hdmi_delta_rejects_wrong_circuit_signal(worksheet_stage, circuit_census):
-    worksheet_stage["signal"] = "HDMI"
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_hdmi_delta_rejects_wrong_circuit_signal(worksheet_stage, circuit_census, signal):
+    worksheet_stage["signal"] = signal
     baseline, current = circuit_census
     with pytest.raises(vwlib.ConnectCADDeltaError, match="Signal"):
         vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
-    current["worksheet-id"]["fields"]["Signal"] = "HDMI"
+    current["worksheet-id"]["fields"]["Signal"] = signal
     assert vwlib._connectcad_verify_delta(worksheet_stage, baseline, current) == "worksheet-id"
     worksheet_stage["circuit_uuid"] = "worksheet-id"
     assert vwlib._connectcad_verify_delta(worksheet_stage, baseline, current) == "worksheet-id"
@@ -907,19 +922,20 @@ def test_hdmi_delta_rejects_wrong_circuit_signal(worksheet_stage, circuit_census
         vwlib._connectcad_verify_delta(worksheet_stage, baseline, current)
 
 
-def test_hdmi_stage_authorization_and_live_signal_drift(staged_writes, live_pair):
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_stage_authorization_and_live_signal_drift(staged_writes, live_pair, signal):
     api, target, payload, intent, store, resource = staged_writes
-    payload["signal"] = "HDMI"
-    _stored_signal(store, payload["stage_id"])
-    _hdmi_profiles(live_pair[3])
+    payload["signal"] = signal
+    _stored_signal(store, payload["stage_id"], signal)
+    _set_profile_signal(live_pair[3], signal)
     response = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
     assert response["status"] == "ready"
-    assert response["signal"] == "HDMI"
-    assert resource["cells"][(4, 3)] == "HDMI"
+    assert response["signal"] == signal
+    assert resource["cells"][(4, 3)] == signal
     ready = dict(payload, worksheet_uuid="sheet-id", staging_census=response["staging_census"])
     assert vwlib.connectcad_circuit_job("authorize", target, ready)["authorization_census"] == response["staging_census"]
     live_pair[3]["first"][0]["signal"] = "???"
-    with pytest.raises(ValueError, match="signal HDMI"):
+    with pytest.raises(ValueError, match=f"signal {signal}"):
         vwlib.connectcad_circuit_job("authorize", target, ready)
 
 
@@ -977,46 +993,61 @@ def test_bound_cleanup_requires_exact_signal_presence_before_drawing(staged_writ
     api.DelObject.assert_not_called()
 
 
-def test_legacy_cleanup_ignores_endpoint_signal_drift_and_preserves_census(staged_writes, live_pair, monkeypatch):
+@pytest.mark.parametrize("signal", [None, "LINE"], ids=["legacy", "line"])
+def test_cleanup_ignores_endpoint_signal_drift_and_preserves_census(staged_writes, live_pair, monkeypatch, signal):
     api, target, payload, intent, store, resource = staged_writes
-    _stored_signal(store, payload["stage_id"], absent=True)
-    payload.pop("signal")
+    _stored_signal(store, payload["stage_id"], signal, absent=signal is None)
+    if signal is None:
+        payload.pop("signal")
+    else:
+        payload["signal"] = signal
+        _set_profile_signal(live_pair[3], signal)
+    snapshot = json.loads(json.dumps(vwlib._connectcad_census()))
     ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
     assert ready["status"] == "ready"
-    assert "signal" not in ready
-    assert "signal" not in store.observe(store.get(payload["stage_id"])).owned
+    if signal is None:
+        assert "signal" not in ready
+        assert "signal" not in store.observe(store.get(payload["stage_id"])).owned
+    else:
+        assert ready["signal"] == signal
     cleanup, cleaning_intent = _prepare_cleanup(store, payload, ready)
-    _hdmi_profiles(live_pair[3])
-    census = vwlib._connectcad_census()
-    snapshot = json.loads(json.dumps(census))
+    _set_profile_signal(live_pair[3], "HDMI")
     monkeypatch.setattr(vwlib, "_connectcad_pair", lambda *_args: pytest.fail("Cleanup inspected endpoints"))
     response = vwlib.connectcad_circuit_job("cleanup", target, cleanup, str(cleaning_intent))
     assert response["status"] == "cleaned"
-    assert "signal" not in response
-    assert "signal" not in store.get(payload["stage_id"])
+    stored = store.get(payload["stage_id"])
+    if signal is None:
+        assert "signal" not in response
+        assert "signal" not in stored
+    else:
+        assert response["signal"] == stored["signal"] == signal
     assert vwlib._connectcad_census() == snapshot
     assert resource["name"] is None
+    assert api.GetObjectByUuid("sheet-id") is None
+    assert api.GetObject(payload["worksheet_name"]) is None
+    assert api.GetObject(payload["temporary_worksheet_name"]) is None
     api.DelObject.assert_called_once_with("sheet")
 
 
-@pytest.mark.parametrize("malformed", [None, "", "SDI"])
+@pytest.mark.parametrize("malformed", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_embedded_malformed_reserved_signal_is_not_legacy(staged_writes, malformed):
     api, target, payload, intent, store, _resource = staged_writes
     _stored_signal(store, payload["stage_id"], signal=malformed)
     result = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
-    assert "signal" in result["error"]
+    assert "Unsupported ConnectCAD stage signal" in result["error"]
     api.CreateWS.assert_not_called()
 
 
 @pytest.mark.parametrize("replay", [False, True])
-def test_hdmi_verify_rejects_live_signal_drift_after_exact_delta(
-    worksheet_stage, live_pair, circuit_census, monkeypatch, replay,
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_verify_rejects_live_signal_drift_after_exact_delta(
+    worksheet_stage, live_pair, circuit_census, monkeypatch, replay, signal,
 ):
     _api, target, _names, profiles = live_pair
-    worksheet_stage["signal"] = "HDMI"
-    _hdmi_profiles(profiles)
+    worksheet_stage["signal"] = signal
+    _set_profile_signal(profiles, signal)
     baseline, current = circuit_census
-    current["worksheet-id"]["fields"]["Signal"] = "HDMI"
+    current["worksheet-id"]["fields"]["Signal"] = signal
     worksheet_stage["authorization_census"] = baseline
     if replay:
         worksheet_stage["circuit_uuid"] = "worksheet-id"
@@ -1024,16 +1055,22 @@ def test_hdmi_verify_rejects_live_signal_drift_after_exact_delta(
         worksheet_stage[end].update(worksheet_stage["pair"][end])
     monkeypatch.setattr(vwlib, "_connectcad_census", lambda: current)
     assert vwlib.connectcad_circuit_job("verify", target, worksheet_stage)["circuit_uuid"] == "worksheet-id"
+    original = current["native-id"]
+    current["native-id"] = dict(original, fields=dict(original["fields"], Cable="changed"))
+    with pytest.raises(vwlib.ConnectCADDeltaError, match="An original circuit changed or is missing"):
+        vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
+    current["native-id"] = original
     profiles["first"][0]["signal"] = "???"
-    with pytest.raises(vwlib.ConnectCADDeltaError, match="signal HDMI"):
+    with pytest.raises(vwlib.ConnectCADDeltaError, match=f"signal {signal}"):
         vwlib.connectcad_circuit_job("verify", target, worksheet_stage)
 
 
-def test_hdmi_authorization_refuses_worksheet_signal_drift(staged_writes, live_pair):
-    _api, target, payload, intent, store, resource = staged_writes
-    payload["signal"] = "HDMI"
-    _stored_signal(store, payload["stage_id"])
-    _hdmi_profiles(live_pair[3])
+@pytest.mark.parametrize("signal", ["HDMI", "LINE"])
+def test_authorization_refuses_worksheet_signal_drift(staged_writes, live_pair, signal):
+    api, target, payload, intent, store, resource = staged_writes
+    payload["signal"] = signal
+    _stored_signal(store, payload["stage_id"], signal)
+    _set_profile_signal(live_pair[3], signal)
     ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
     assert ready["status"] == "ready"
     resource["cells"][(4, 3)] = "???"
@@ -1041,3 +1078,4 @@ def test_hdmi_authorization_refuses_worksheet_signal_drift(staged_writes, live_p
         vwlib.connectcad_circuit_job("authorize", target, dict(
             payload, worksheet_uuid="sheet-id", staging_census=ready["staging_census"],
         ))
+    api.DelObject.assert_not_called()
