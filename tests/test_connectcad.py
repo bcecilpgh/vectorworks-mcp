@@ -539,7 +539,10 @@ def staged_writes(worksheet_stage, live_pair, published_stage, circuit_census, m
     for end in ("source", "destination"):
         stage[end] = dict(stage[end], **stage["pair"][end])
     baseline, _current = circuit_census
-    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: baseline)
+    drawing_circuits = dict(baseline)
+    circuit_handles = {uuid: "circuit-" + uuid for uuid in baseline}
+    circuit_uuids = {handle: uuid for uuid, handle in circuit_handles.items()}
+    monkeypatch.setattr(vwlib, "_connectcad_census", lambda: dict(drawing_circuits))
     monkeypatch.setattr(vwlib, "_connectcad_require_checked_writers", lambda _names: None)
     resource = {"name": None, "cells": {}}
     device_api = api.GetObjectByUuid.side_effect
@@ -548,9 +551,12 @@ def staged_writes(worksheet_stage, live_pair, published_stage, circuit_census, m
     api.GetName.side_effect = lambda h: resource["name"] if h == "sheet" else "Device"
     api.GetObject.side_effect = lambda name: "sheet" if name == resource["name"] else None
     api.GetObjectByUuid.side_effect = (
-        lambda uuid: ("sheet" if resource["name"] else None) if uuid == "sheet-id" else device_api(uuid)
+        lambda uuid: ("sheet" if resource["name"] else None) if uuid == "sheet-id"
+        else circuit_handles.get(uuid) if uuid in baseline else device_api(uuid)
     )
-    api.GetObjectUuid.side_effect = lambda h: "sheet-id" if h == "sheet" else device_uuid(h)
+    api.GetObjectUuid.side_effect = (
+        lambda h: "sheet-id" if h == "sheet" else circuit_uuids.get(h) or device_uuid(h)
+    )
     api.GetTypeN.side_effect = lambda h: 18 if h == "sheet" else 86
     api.GetWSRowColumnCount.return_value = (4, 22)
     api.IsWSDatabaseRow.return_value = False
@@ -560,7 +566,15 @@ def staged_writes(worksheet_stage, live_pair, published_stage, circuit_census, m
         lambda _h, row, col, _bottom, _right, literal: resource["cells"].update({(row, col): literal})
     )
     api.SetName.side_effect = lambda _h, name: resource.update(name=name)
-    api.DelObject.side_effect = lambda _h: resource.update(name=None)
+    def delete(handle):
+        if handle == "sheet":
+            resource.update(name=None)
+        else:
+            uuid = circuit_uuids.pop(handle)
+            circuit_handles.pop(uuid)
+            drawing_circuits.pop(uuid)
+
+    api.DelObject.side_effect = delete
     return api, target, stage, intent, store, resource
 
 
@@ -1003,6 +1017,7 @@ def test_cleanup_ignores_endpoint_signal_drift_and_preserves_census(staged_write
         payload["signal"] = signal
         _set_profile_signal(live_pair[3], signal)
     snapshot = json.loads(json.dumps(vwlib._connectcad_census()))
+    assert snapshot and all(api.GetObjectByUuid(uuid) is not None for uuid in snapshot)
     ready = vwlib.connectcad_circuit_job("stage", target, payload, str(intent))
     assert ready["status"] == "ready"
     if signal is None:
