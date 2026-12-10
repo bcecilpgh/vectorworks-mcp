@@ -129,7 +129,7 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_get_record`, `vw_set_record` | Read/write record fields or plug-in parameters |
 | `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
 | `vw_trace_connectcad_signal` | Trace recorded circuits downstream or upstream from one socket, continuing only through the exact same IO socket |
-| `vw_stage_connectcad_circuit` | Stage one ConnectCAD circuit in a saved drawing with signal `???` (default) or explicit `HDMI` |
+| `vw_stage_connectcad_circuit` | Stage one ConnectCAD circuit in a saved drawing with signal `???` (default), explicit `HDMI`, or explicit `LINE` |
 | `vw_connectcad_circuit_stage` | Read stage status, authorize the native picker, verify its result or clean up the owned worksheet |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
 | `vw_list_lighting_devices` | Every Lighting Device: unit, channel, address, purpose, position, type, color, gobo, focus… |
@@ -213,13 +213,18 @@ contain Generic or VideoDA Devices, Sockets, Circuits, and regular geometry.
 The write tools refuse External devices and unclassified plug-in objects
 anywhere in the drawing.
 This workflow supports one unused native Device profile `OUT` socket and one
-unused `IN` socket, both with exactly the requested signal: `???` by default,
-or `HDMI` when explicitly requested with `signal="HDMI"`. HDMI has native
-attached-circuit and save/reopen evidence on a disposable control drawing.
-No other signals are admitted, and the tools never change socket signals.
+unused `IN` socket. Both must exactly match the requested signal, with `???`
+as the default and `signal="HDMI"` or `signal="LINE"` as explicit options.
+The tools leave socket signals and connectors unchanged.
 Use regular devices with unambiguous worksheet names. Use `vw_get_connectcad_schematic`
 to find the Device and socket UUIDs. Set `VWMCP_TOOLS_OFF=connectcad` in the
 server environment and restart the session to hide the entire group.
+
+The public HDMI workflow passed native attachment and save/reopen checks on
+a disposable drawing. The HDMI bundle was installed in Claude Desktop and
+checked over direct MCP from the installed runtime. The Claude chat check
+hit the usage limit before tool execution. Native acceptance of the public
+LINE workflow is pending.
 
 If Apple Events cannot reach Vectorworks, select `manual` under **Vectorworks
 job trigger** in the extension settings or set `VWMCP_TRIGGER=manual` in a
@@ -229,30 +234,40 @@ The native picker still opens through **Run Script** in either trigger mode.
 
 1. Call `vw_stage_connectcad_circuit` with the canonical absolute
    `document_path` and the source and destination Device and socket UUIDs.
-   Omit `signal` for `???`, or pass `signal="HDMI"` for HDMI. Keep the returned
-   `stage_id` and reserved `signal`. An identical pending pair and signal
+   Omit `signal` for `???`, or pass `signal="HDMI"` or `signal="LINE"`. Keep the
+   returned `stage_id` and reserved `signal`. An identical pending pair and signal
    returns the existing stage. Another signal for that pair or a different
    pair in the same drawing returns `stage_busy`.
 2. Generate and retain a fresh UUIDv4 as `attempt_id`. Call
    `vw_connectcad_circuit_stage` with `action="authorize"`, `stage_id`, and that
    ID. An `authorized` response supplies `picker_script`, `picker_receipt`, and
    `worksheet_name`. Use `action="status"` to check progress locally.
-3. Keep exclusive control of Vectorworks from launch through dismissal. Use
-   **Tools > Plug-ins > Run Script** to open the exact `picker_script` file.
+3. Before opening the picker, get the expected launch ID and authorized
+   revision from the last two arguments of the exact launcher's final
+   literal `_run_native_picker(...)` call or from the matching `authorized`
+   row in the private stage database. Read the database in read-only mode
+   and match the row by stage ID and retained attempt ID. Its payload
+   stores the launch ID as `operation_id` and the authorized revision as
+   `launch_revision`. Confirm the launch ID matches the
+   `<launch_id>.picker.py` filename. Keep the returned authorization for the
+   remaining checks and use the invoking receipt only for comparison.
+   Confirm the bridge has no queued or running jobs. Keep exclusive control
+   of Vectorworks from launch through dismissal. Open the exact
+   `picker_script` through **Tools > Plug-ins > Run Script**.
    The script checks the drawing, layer, endpoints, worksheet, and original
-   circuit census before opening **Make Connections from List**. Keep bridge
-   jobs idle while the picker is open, including document and layer queries.
+   circuit census before opening **Make Connections from List**. Keep the
+   bridge idle until the picker closes. Make no bridge calls, including
+   document and layer queries, and claim no jobs while it is open.
 4. Select the exact `worksheet_name`. Before clicking **OK**, read the exact
-   local file at `picker_receipt`. Confirm its `version` is `1`, its `state`
-   is `invoking`, and its `launch_id` matches the ID in the
-   `<launch_id>.picker.py` filename. Match the receipt's `stage_id`,
-   `document.path`, `document.name`, `layer`, `layer_uuid`,
-   `worksheet_name`, and `worksheet_uuid` to the authorization. If the
-   authorization contains `signal`, the receipt must contain the same value;
-   cancel if it is missing or different. For legacy absent-key stages, retain
-   the original receipt checks. Cancel if
-   the receipt is missing, a value differs, or the selection cannot be
-   confirmed.
+   private file at `picker_receipt`. Confirm its `version` is `1`, its `state`
+   is `invoking`, and its `launch_id` and `revision` match the values
+   recorded before launch. Match the receipt's `stage_id`, saved drawing
+   name and path (`document.name` and `document.path`), layer name and UUID,
+   and worksheet name and UUID to the authorization. If the authorization
+   contains `signal`, require the same explicit value in the receipt. For
+   legacy absent-key stages, require that the receipt also omits `signal`
+   and use `???`. Cancel if the receipt is missing, a check fails, or the
+   selection cannot be confirmed.
 5. Once the picker is closed and the original attempt can no longer submit,
    call `action="verify"` with the original `attempt_id`. Use
    `picker_outcome="submitted"` if the operator clicked **OK**. Use
@@ -285,13 +300,23 @@ can change the reservation. Edited socket or worksheet signals refuse launch;
 a new circuit with a different signal cannot verify. Legacy receipt shapes
 remain unchanged, and in-flight attempts must not be regenerated to migrate them.
 
-Before upgrading or rolling back across this HDMI signal amendment, finish
-active stages using the build that generated them and the same bridge home.
-Keep older servers and triggers off that home during recovery. Close every
-picker, reconcile its outcome, and complete cleanup. Wait for all issued bridge
-jobs to settle and for every active stage to reach `cleaned` or `not_staged`
-before switching builds. Queued jobs and picker scripts keep the drawing
-checks from the build that created them.
+Before upgrading or rolling back, recover active work with the build that
+generated it, the same bridge home, and the original drawing and layer.
+Keep competing servers, triggers, and older Doctor processes off the home.
+Close every picker, reconcile its outcome, settle all issued bridge jobs,
+and finish every active stage as `cleaned` or `not_staged`. Stop the
+generating build's producers and recheck for queued or running jobs, active
+stages, and open pickers before switching. If recovery is unresolved, keep
+the home reserved for that build. Recovery never resubmits a picker
+automatically.
+
+The earlier HDMI build rejects explicit `LINE` stage records, including
+terminal history. After active LINE stages are drained, it can stage new
+work because its active-stage lookup skips `cleaned` and `not_staged`
+records. Preserve terminal LINE records and their evidence, and use a
+LINE-aware build for later status or history lookup. Keep pre-HDMI builds
+out of active LINE recovery because they lack the HDMI build's signal
+validation.
 [Claude configuration](docs/claude-config.md#connectcad-bridge-home)
 
 ## Skills for Claude

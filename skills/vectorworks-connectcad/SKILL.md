@@ -81,12 +81,13 @@ Use one unused OUT-to-IN pair on the same active design layer.
 two Device and socket UUIDs. The tool enforces the supported build, drawing
 scope, and signal pair.
 
-Omit `signal` for `???`, or request `signal="HDMI"` explicitly. Both live
-sockets must exactly match that signal; the tool never changes sockets and
-admits no other signals. HDMI has attached-circuit and save/reopen evidence
-on a disposable control drawing. New stages persist the immutable requested
-signal and return it to the operator. Only a missing key on a legacy stage
-means `???`; explicit null, empty or unsupported stored values refuse.
+Omit `signal` for `???`, or request `signal="HDMI"` or `signal="LINE"`
+explicitly. Both live sockets must exactly match that signal. The tool
+never changes sockets. HDMI has attached-circuit and save/reopen evidence
+on a disposable control drawing. Native acceptance of the public LINE
+workflow is pending. New stages persist the immutable requested signal
+and return it to the operator. Only a missing key on a legacy stage means
+`???`. Explicit null, empty or unsupported stored values refuse.
 The same pending pair and signal returns its existing stage; another signal
 for that pair conflicts. Signal edits to the sockets or worksheet refuse
 launch, and a circuit with a different signal cannot verify.
@@ -95,30 +96,55 @@ Writes require macOS Vectorworks 2026 Update 7 (build 879357), a saved drawing
 at the top level, and both Devices on the pinned active design layer. Generic
 and VideoDA Devices are supported. Referenced layers, viewports, External
 devices and unclassified plug-in objects anywhere in the drawing remain
-refused. HDMI does not broaden the real-project write census.
+refused. With `VWMCP_TRIGGER=manual`, use **Tools > MCP Run Job** once per
+queued job while the tool call waits. Open the native picker separately
+through **Run Script**.
 
 1. Keep the returned stage ID. Generate and retain a fresh UUIDv4 attempt ID,
-   then call `vw_connectcad_circuit_stage(action="authorize")`.
-2. Open the exact authorized script through **Tools > Plug-ins > Run Script**.
-   Before submitting, match the selected worksheet and the invocation receipt
-   to the authorization, including the launch ID, saved path, layer name and
-   UUID, and worksheet name and UUID. Require version `1` and state `invoking`.
-   If the authorization includes `signal`, require the same explicit value
-   in the receipt and cancel on a missing or different value. For legacy
-   absent-key stages, retain the original receipt checks.
-3. After the picker closes, call `verify` with the retained attempt ID and
+   then call `vw_connectcad_circuit_stage(action="authorize")`. Continue only
+   with an `authorized` result.
+2. Before opening the picker, take the expected launch ID and authorized
+   revision from the exact launcher's final literal `_run_native_picker(...)`
+   call or by reading the `authorized` stage row in read-only mode, matching
+   the stage ID and retained attempt ID. Check the launcher filename against
+   the expected launch ID. Use the invoking receipt only for comparison.
+   Confirm there are no queued or running bridge jobs. Keep exclusive
+   control of Vectorworks through dismissal.
+   Use **Tools > Plug-ins > Run Script** to open the exact `picker_script`.
+   Keep the bridge idle until the picker closes, with no bridge calls or
+   job claims.
+3. Before **OK**, confirm the exact worksheet selection and read the private
+   receipt at `picker_receipt`. Require version `1` and state `invoking`.
+   Match its `launch_id` and `revision` to the pre-launch values, and its
+   stage ID, saved document name and path, layer name and UUID, and worksheet
+   name and UUID to the authorization. Require the same explicit
+   value if the authorization includes `signal`. For explicit signals,
+   cancel on a missing or different value. For legacy absent-key stages,
+   keep the original receipt checks, require that the receipt also omits
+   `signal`, and use `???`. Cancel if any check fails or cannot be completed.
+4. After the picker closes, call `verify` with the retained attempt ID and
    the observed outcome. Use `submitted` after OK, `cancelled_before_submit`
    after a confirmed cancellation, and `unobserved` when the outcome is
    uncertain.
-4. Record the verified circuit UUID. Call `cleanup` to remove the owned
+5. Record the verified circuit UUID. Call `cleanup` to remove the owned
    worksheet. Cleanup preserves the circuit. Use Vectorworks to change or
    remove that circuit after locating it by UUID. `vw_revert_last` addresses
    journaled edits and can reach an earlier edit here.
 
-Before upgrading or rolling back across the HDMI signal amendment, keep the
-build that generated active work and the same bridge home. Keep older
-servers and triggers off that home during recovery. Close every picker,
-reconcile its outcome, settle all issued bridge jobs, and finish each active
-stage as `cleaned` or `not_staged` before switching builds. Legacy receipts
-keep their original identity shape; never regenerate an in-flight attempt
-to migrate it.
+Before upgrading or rolling back, recover active work with the build that
+generated it, the same bridge home, and the original drawing and layer.
+Keep competing servers, triggers, and older Doctor processes off the home.
+Close every picker, reconcile its outcome, settle all issued bridge jobs,
+and finish each active stage as `cleaned` or `not_staged`. Quiesce the
+generating build's producers and recheck that there are no queued or
+running jobs, active stages, or open pickers before switching. If recovery
+is unresolved, reserve the home for the generating build. Keep the
+original attempt and receipts. Recovery never resubmits a picker
+automatically.
+
+The HDMI baseline rejects explicit `LINE` records, including terminal
+history. It can stage new work after active LINE stages are drained
+because it skips `cleaned` and `not_staged` records in active-stage lookup.
+Preserve terminal LINE records and evidence and use a LINE-aware build for
+status or history lookup. Keep pre-HDMI builds out of active LINE recovery
+because they lack the HDMI baseline's signal validation.

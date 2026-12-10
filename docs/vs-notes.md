@@ -1207,10 +1207,14 @@ reverted; both censuses ended at their baselines.
   at hops one and two, stopped at the receiving Device's separate routing
   boundary, and reported `truncated=false`. The result describes recorded
   connectivity and does not establish routing inside that Device.
-- The latest extracted MCPB exposed 65 tools over actual stdio. The following
-  public workflow controls ran on macOS Vectorworks 2026 Update 7
-  (`31, 7, 0, 1, 879357`) with the manual **MCP Run Job** trigger. The bundle
-  has not yet been installed in Claude Desktop.
+- The HDMI pilot's extracted MCPB exposed 65 tools over actual stdio. The
+  following public workflow controls ran on macOS Vectorworks 2026 Update 7
+  (`31, 7, 0, 1, 879357`) with the manual **MCP Run Job** trigger.
+- The HDMI MCPB was installed and enabled in Claude Desktop. A direct MCP
+  stdio check from the installed runtime listed the tools and reproduced
+  the full drawing inventory baseline. The Claude chat check was blocked
+  by the usage limit before tool execution. Native acceptance of the public
+  LINE workflow is pending.
 - The explicit `signal="HDMI"` control used two library Generic Devices with
   14 sockets and one original, natively attached `LINE` circuit. Public stage
   and authorize calls produced the exact worksheet selected in the native
@@ -1225,7 +1229,7 @@ reverted; both censuses ended at their baselines.
   and cleanup all returned `???`. Save, Close and Open again preserved the
   full census increase from 1 to 2, the identical original record, and the
   added circuit UUID. Both owned worksheet identities were absent.
-- The latest package repeat read the disposable real AV drawing copy:
+- The HDMI package repeat read the disposable real AV drawing copy:
   39 Devices, 345 sockets and 99 circuits. It traced two legs through the
   same uniquely resolved IO socket with `truncated=false`. Public staging
   on the active design layer refused the viewport census before creating

@@ -40,11 +40,15 @@ before changing anything that touches Vectorworks.
 - `src/vwmcp/tools/connectcad.py`: schematic inventory (devices, profile
   sockets, circuits with recorded endpoints), bounded read-only tracing via
   `connectcad_trace.py`, and the one-circuit worksheet lifecycle (stage,
-  authorize, verify, cleanup). Tool group `connectcad`. Circuit writes support
-  `???` by default or explicit `HDMI` on macOS Vectorworks 2026 Update 7.
-  Both sockets must exactly match the requested signal. The coordinator uses
-  `connectcad_stage.py` for private stage state and protected job receipts
-  under `VWMCP_HOME`.
+  authorize, verify, cleanup). Tool group `connectcad`. Circuit staging takes
+  `???` by default or explicit `signal="HDMI"` or `signal="LINE"` on macOS
+  Vectorworks 2026 Update 7 (build 879357). Both unused OUT and IN sockets
+  must exactly match the requested signal. The saved drawing must be at
+  the top level with both devices on the pinned active design layer. The
+  write census admits Generic and VideoDA Devices and refuses referenced
+  layers, viewports, External devices, and unclassified plug-in objects
+  anywhere in the drawing. The coordinator uses `connectcad_stage.py` for
+  private stage state and protected job receipts under `VWMCP_HOME`.
 - `src/vwmcp/library.py`: finds library `.vwx` files on disk (app + user folders).
 - `src/vwmcp/mvr.py` (+ `vwlib.mvr_data`): `vw_mvr_check`, MVR export pre-flight;
   pure checks over device rows (2026-11-20, offline). `hookup.py`: `vw_import_hookup`,
@@ -178,12 +182,37 @@ before changing anything that touches Vectorworks.
   model; reverted). ConnectCAD staging uses the canonical `document_path`,
   and later actions use the pinned stage. Start a live session with
   `vw_list_documents`.
-- Run the authorized ConnectCAD picker script through **Tools > Plug-ins >
-  Run Script** with exclusive control of Vectorworks. Verify the local
-  invocation receipt and exact worksheet selection before **OK**. Keep
-  bridge jobs idle until dismissal. Verify the observed result with the
-  original attempt ID. Only enable writes on a home used exclusively by
-  marker-aware servers and Doctor. [ConnectCAD workflow](README.md#create-one-connectcad-circuit)
+- Before opening the ConnectCAD picker, get the expected launch ID and
+  authorized revision from the exact launcher's final literal
+  `_run_native_picker(...)` call or by reading the `authorized` stage row in
+  read-only mode, matching the stage ID and retained attempt ID. Check the
+  launcher filename against the expected launch ID. Use the invoking receipt
+  only for comparison. Confirm no bridge jobs are queued or running. Open
+  the exact authorized `picker_script` through **Tools > Plug-ins > Run Script**.
+  Keep exclusive control of Vectorworks until dismissal. Make no bridge
+  calls or job claims while the picker is open. Before **OK**, confirm the
+  exact worksheet selection. Require version `1` and state `invoking` in
+  the private receipt at `picker_receipt`. Match its launch ID and revision
+  to the pre-launch values and its stage ID, saved document name and path, layer
+  name and UUID, and worksheet name and UUID to the authorization. Require
+  the same explicit `signal` as the authorization, or require that both
+  omit it for a legacy `???` stage. Cancel if any check fails or cannot be
+  completed. After dismissal, verify the observed result with the original
+  attempt ID. Only enable writes on a home used exclusively by marker-aware
+  servers and Doctor. [ConnectCAD workflow](README.md#create-one-connectcad-circuit)
+- Recover issued ConnectCAD jobs and picker attempts with the build that
+  generated them, the same bridge home, and the original drawing and layer.
+  Stop competing producers and keep older Doctor processes off the home.
+  Confirm picker dismissal, reconcile the observed outcome, and settle all
+  issued jobs. Before switching builds, finish every active stage as
+  `cleaned` or `not_staged`, stop the generating build's producers, and
+  recheck that jobs, stages, and pickers are idle. Reserve the home for that
+  build on unresolved recovery. Recovery never resubmits a picker
+  automatically. The HDMI baseline rejects explicit `LINE` stage records,
+  including terminal history. It can stage new work after the active LINE
+  stages are drained because active lookup skips `cleaned` and `not_staged`.
+  Preserve terminal LINE evidence and use a LINE-aware build for later
+  status or history lookup. Keep pre-HDMI builds out of active LINE recovery.
 
 ## Development
 
@@ -299,8 +328,10 @@ on a throwaway doc and record findings in `docs/vs-notes.md`:
 (test_mcp.vwx, 2027 open beside it): class standard, sheet + title block, platform,
 ramp, soft goods, band, screenshot mapping all verified and reverted (vs-notes
 "Live findings 2026-11-20"). `vw_mvr_check` and `vw_import_hookup` verified on the BL
-plot the same day. Still unverified: the `.mcpb` install in Claude Desktop, hoists
-(current Hoist plug-in name unknown; legacy `HoistVW` only), truss corners (record read).
+plot the same day. That batch left the `.mcpb` installation in Claude Desktop,
+hoists (legacy `HoistVW` identified), and truss corners (record read) unverified.
+The later HDMI bundle installation and direct MCP check are recorded in
+[the ConnectCAD fork pilot](docs/vs-notes.md#connectcad-fork-pilot-on-vectorworks-2026-update-7).
 - [x] a. `vw_mvr_check` (live on the BL plot: `FixtureID` is the fixture type
       name, not an id; `GDTF Fixture Mode` separate; `GetSymbolType` 0/2 confirmed).
 - [x] b. `vw_apply_class_standard`, `vw_create_sheet` (live: object variable 1003 =
@@ -344,7 +375,9 @@ Distribution:
 - [x] CI (2026-11-19): `.github/workflows/tests.yml`, pytest + lint + build on macOS and Linux.
 - [~] ConnectCAD: schematic inventory, bounded recorded-signal tracing through
       the exact same IO socket, socket-bearing library Device placement, and
-      one-circuit worksheet creation with `???` or explicit `HDMI` are implemented.
+      one-circuit worksheet creation with `???`, explicit `HDMI`, or explicit
+      `LINE` are implemented. Native acceptance of the public LINE workflow
+      is pending.
       Broader circuit creation scope and device-internal routing remain future work.
 - [ ] Stretch from the original brief: Vision/MVR export, GDTF fixture mapping.
 
