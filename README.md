@@ -229,7 +229,7 @@ On December 10, 2026, the public LINE workflow added one attached circuit
 in a disposable drawing. Verification through the extracted MCPB and an
 independent wheel server returned the same circuit UUID. Saving and reopening
 preserved that UUID and the original circuit records. The staging worksheet
-was absent. [LINE native verification details](docs/vs-notes.md#public-line-workflow-2026-12-10)
+was absent.
 
 If Apple Events cannot reach Vectorworks, select `manual` under **Vectorworks
 job trigger** in the extension settings or set `VWMCP_TRIGGER=manual` in a
