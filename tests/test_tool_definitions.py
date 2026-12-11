@@ -112,10 +112,10 @@ def test_connectcad_stdio_tools_and_schema(tmp_path, disabled):
                 "document_path", "source_device_uuid", "source_socket_uuid",
                 "destination_device_uuid", "destination_socket_uuid",
             }
-            signal = staging["properties"]["signal"]
-            assert signal["enum"] == ["???", "HDMI"]
-            assert signal["default"] == "???"
-            assert "exactly match" in signal["description"]
+            signal_schema = staging["properties"]["signal"]
+            assert signal_schema["enum"] == ["???", "HDMI", "LINE"]
+            assert signal_schema["default"] == "???"
+            assert "exactly match" in signal_schema["description"]
             action = tools["vw_connectcad_circuit_stage"].input_schema
             assert set(action["required"]) == {"stage_id", "action"}
             props = action["properties"]
@@ -163,13 +163,18 @@ mcp.run("stdio")
     async def check():
         async with stdio_client(params) as (read, write), ClientSession(read, write, read_timeout_seconds=10) as client:
             await client.initialize()
-            for signal in (None, "", "SDI"):
+            listed = (await client.list_tools()).tools
+            assert CONNECTCAD_TOOLS <= {tool.name for tool in listed}
+            for signal in ("LAN", "line", None, "", 123, ["LINE"], "SDI"):
                 invalid = await client.call_tool("vw_stage_connectcad_circuit", {**arguments, "signal": signal})
                 assert invalid.is_error
                 message = invalid.content[0].text
-                assert "signal" in message and "HDMI" in message and "???" in message
+                assert "validation error" in message
+                assert "\nsignal\n" in message
+                assert "type=literal_error" in message
+                assert "Input should be '???', 'HDMI' or 'LINE'" in message
                 assert not list(tmp_path.iterdir()), "invalid signal must not open the bridge or create a worksheet"
-            for explicit in ({}, {"signal": "???"}, {"signal": "HDMI"}):
+            for explicit in ({}, {"signal": "???"}, {"signal": "HDMI"}, {"signal": "LINE"}):
                 result = await client.call_tool("vw_stage_connectcad_circuit", {**arguments, **explicit})
                 assert not result.is_error
                 assert json.loads(result.content[0].text) == {
@@ -183,7 +188,7 @@ mcp.run("stdio")
     assert {path.name for path in tmp_path.iterdir()} == {"bridge-opened"}
 
 
-@pytest.mark.parametrize("invalid_signal", [None, "", "SDI"])
+@pytest.mark.parametrize("invalid_signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_connectcad_stdio_malformed_persisted_signal_is_descriptive_and_unchanged(tmp_path, invalid_signal):
     from vwmcp.connectcad_stage import StageStore
 
@@ -234,6 +239,8 @@ mcp.run("stdio")
     async def check():
         async with stdio_client(params) as (read, write), ClientSession(read, write, read_timeout_seconds=10) as client:
             await client.initialize()
+            listed = (await client.list_tools()).tools
+            assert CONNECTCAD_TOOLS <= {tool.name for tool in listed}
             requests = [("vw_stage_connectcad_circuit", {
                 "document_path": str(drawing), "signal": "HDMI",
                 **{f"{end}_{key}": value for end, ids in pair.items() for key, value in ids.items()},
@@ -243,7 +250,7 @@ mcp.run("stdio")
             for tool, arguments in requests:
                 result = await client.call_tool(tool, arguments)
                 assert result.is_error
-                assert "Unsupported ConnectCAD stage signal; expected ??? or HDMI" in result.content[0].text
+                assert "Unsupported ConnectCAD stage signal; expected ???, HDMI or LINE" in result.content[0].text
                 assert not (root / "unexpected-live-call").exists()
                 with sqlite3.connect(store.database) as db:
                     assert db.execute("SELECT * FROM stages").fetchall() == original

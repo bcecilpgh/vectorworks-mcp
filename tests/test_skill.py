@@ -48,7 +48,10 @@ def test_skill_uses_the_real_mvr_check_names():
 
 def test_connectcad_skill_explains_signal_receipts_and_drain_policy():
     text = (SKILLS / "vectorworks-connectcad" / "SKILL.md").read_text(encoding="utf-8")
-    for required in ('signal="HDMI"', "Both live", "exactly match", "never changes sockets",
+    for signal in ("HDMI", "LINE"):
+        assert f'signal="{signal}"' in text, signal
+    for required in ("Both live", "exactly match",
+                     "never changes sockets",
                      "missing key on a legacy stage", "null, empty or unsupported",
                      "version `1` and state `invoking`", "authorization includes `signal`",
                      "cancel on a missing or different value", "original receipt checks",

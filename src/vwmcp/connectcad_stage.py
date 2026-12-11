@@ -58,8 +58,8 @@ def generation(stage: dict) -> dict:
 def stage_signal(stage: dict) -> str:
     """Only a missing legacy key defaults to the unknown signal."""
     value = stage.get("signal", "???")
-    if not isinstance(value, str) or value not in ("???", "HDMI"):
-        raise StageError("Unsupported ConnectCAD stage signal; expected ??? or HDMI")
+    if not isinstance(value, str) or value not in ("???", "HDMI", "LINE"):
+        raise StageError("Unsupported ConnectCAD stage signal; expected ???, HDMI or LINE")
     return value
 
 

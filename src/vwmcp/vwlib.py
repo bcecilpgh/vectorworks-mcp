@@ -392,8 +392,8 @@ def _connectcad_lookup_key(name):
 
 def _connectcad_signal(stage):
     value = stage.get("signal", "???")
-    if not isinstance(value, str) or value not in ("???", "HDMI"):
-        raise ValueError("Unsupported ConnectCAD stage signal; expected ??? or HDMI")
+    if not isinstance(value, str) or value not in ("???", "HDMI", "LINE"):
+        raise ValueError("Unsupported ConnectCAD stage signal; expected ???, HDMI or LINE")
     return value
 
 

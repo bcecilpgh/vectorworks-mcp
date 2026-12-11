@@ -22,7 +22,7 @@ from vwmcp.connectcad_stage import StageBusy, StageError, StageStore, generation
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the native launcher uses POSIX locks")
 
 
-@pytest.fixture(params=["???", "HDMI", None], ids=["explicit-unknown", "hdmi", "legacy"])
+@pytest.fixture(params=["???", "HDMI", "LINE", None], ids=["explicit-unknown", "hdmi", "line", "legacy"])
 def prepared(tmp_path, request):
     drawing = tmp_path / "Schematic.vwx"
     drawing.touch()
@@ -312,7 +312,8 @@ def test_missing_return_never_replays_and_only_missing_pid_is_orphaned(prepared,
 
 
 @pytest.mark.parametrize("change", ["unreadable", "wrong_pid", "wrong_revision", "wrong_worksheet",
-                                    "missing_claim", "refused_and_invoked", "public_claim", "wrong_signal", "missing_signal"])
+                                    "missing_claim", "refused_and_invoked", "public_claim", "wrong_signal",
+                                    "missing_signal", "invalid_signal"])
 def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
     store, staged, script, invoked = prepared
     stage = _authorize(store, staged)
@@ -330,6 +331,8 @@ def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
         terminal.write_text(json.dumps(dict(receipt, worksheet_uuid="changed")))
     elif change == "wrong_signal":
         terminal.write_text(json.dumps(dict(receipt, signal="???" if stage.get("signal") == "HDMI" else "HDMI")))
+    elif change == "invalid_signal":
+        terminal.write_text(json.dumps(dict(receipt, signal=None)))
     elif change == "missing_signal":
         if "signal" in receipt:
             receipt.pop("signal")
@@ -347,7 +350,8 @@ def test_malformed_or_contradictory_ledger_fails_closed(prepared, api, change):
     api.DoMenuTextByName.assert_called_once_with("Make Connections from List", 0)
 
 
-@pytest.mark.parametrize("signal", ["???", "HDMI"])
+@pytest.mark.parametrize("prepared", ["???"], indirect=True)
+@pytest.mark.parametrize("signal", ["???", "HDMI", "LINE"])
 def test_native_identity_carries_only_explicit_valid_signal(prepared, signal):
     from vwmcp.connectcad_native_job import _picker_identity
     _store, staged, _script, _invoked = prepared
@@ -358,12 +362,12 @@ def test_native_identity_carries_only_explicit_valid_signal(prepared, signal):
     legacy = _picker_identity(stage)
     assert "signal" not in legacy
     assert identity == dict(legacy, signal=signal)
-    for malformed in (None, "", "SDI"):
+    for malformed in ("LAN", "line", None, "", 123, ["LINE"], "SDI"):
         with pytest.raises(ValueError, match="signal"):
             _picker_identity(dict(stage, signal=malformed))
 
 
-@pytest.mark.parametrize("signal", [None, "", "SDI"])
+@pytest.mark.parametrize("signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
 def test_native_malformed_persisted_signal_cannot_launch_or_create_claim(prepared, api, signal):
     store, staged, script, invoked = prepared
     stage = _authorize(store, staged)

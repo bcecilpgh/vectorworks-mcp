@@ -53,14 +53,14 @@ def vw_stage_connectcad_circuit(
     source_socket_uuid: Annotated[str, Field(description="UUID of the unused OUT socket in the source Device profile.")],
     destination_device_uuid: Annotated[str, Field(description="UUID of the native ConnectCAD destination Device.")],
     destination_socket_uuid: Annotated[str, Field(description="UUID of the unused IN socket in the destination Device profile.")],
-    signal: Annotated[Literal["???", "HDMI"], Field(description=(
-        "Reserved circuit signal. Both live sockets must exactly match ??? (default) or HDMI; sockets are never changed."
+    signal: Annotated[Literal["???", "HDMI", "LINE"], Field(description=(
+        "Reserved circuit signal. Both live sockets must exactly match ??? (default), HDMI, or LINE; sockets are never changed."
     ))] = "???",
 ) -> dict:
     """Stage a worksheet for one ConnectCAD circuit between unused OUT and IN sockets on the active design layer.
 
     Requires macOS and Vectorworks 2026 Update 7 in top-level editing context.
-    Both sockets must exactly match signal (??? by default, or explicit HDMI).
+    Both sockets must exactly match signal (??? by default, or explicit HDMI or LINE).
     Get their Device and socket UUIDs
     from vw_get_connectcad_schematic. Use a drawing with Generic or VideoDA
     Devices, Sockets, Circuits, and regular geometry. Referenced layers,
@@ -106,14 +106,17 @@ def vw_connectcad_circuit_stage(
 
     Status is a local observation. Only a successful authorization gives
     picker permission. Keep exclusive control of Vectorworks through picker
-    dismissal. Open the returned picker_script in Tools > Plug-ins > Run
-    Script. Before OK, confirm the exact worksheet_name is selected and the
-    version 1 receipt at picker_receipt has state invoking and matches the
-    stage, script launch ID, saved drawing, and the layer and worksheet names
-    and UUIDs. If the authorization contains signal, the receipt must contain
-    that exact signal; cancel on a missing or different value. Legacy stages
-    without the key keep the original receipt checks and ??? signal behavior.
-    Keep bridge jobs idle while the picker is open. After dismissal, verify
+    dismissal. Before opening the picker, obtain the expected launch ID and
+    authorized revision from the exact launcher's final literal _run_native_picker
+    call or the matching authorized stage row. Open the returned picker_script
+    in Tools > Plug-ins > Run Script. Before OK, confirm the exact worksheet_name
+    is selected and the version 1 receipt at picker_receipt has state invoking.
+    Match the receipt's launch_id and revision to the expected values. Also
+    match the authorized stage ID, saved document name and path, and layer and
+    worksheet names and UUIDs. If the authorization contains signal, match that
+    exact signal in the receipt. For legacy stages, confirm the receipt also
+    omits signal and use ???. Cancel if any check fails or cannot be completed.
+    Keep bridge jobs idle until the picker closes. After dismissal, verify
     with the retained attempt_id and observed outcome. An unobserved outcome
     leaves the attempt reserved. An unchanged, confirmed cancellation can
     return retry_ready. A verified_receipt is historical. A verify replay

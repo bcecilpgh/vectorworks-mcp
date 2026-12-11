@@ -258,7 +258,7 @@ def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
 
 
 def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: dict,
-                  signal: Literal["???", "HDMI"] = "???") -> dict:
+                  signal: Literal["???", "HDMI", "LINE"] = "???") -> dict:
     """Prepare one exact worksheet for the saved drawing and resolved endpoints."""
     signal = stage_signal({"signal": signal})
     key = document_path(requested_path)

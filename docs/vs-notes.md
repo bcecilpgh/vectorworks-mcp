@@ -1207,10 +1207,13 @@ reverted; both censuses ended at their baselines.
   at hops one and two, stopped at the receiving Device's separate routing
   boundary, and reported `truncated=false`. The result describes recorded
   connectivity and does not establish routing inside that Device.
-- The latest extracted MCPB exposed 65 tools over actual stdio. The following
-  public workflow controls ran on macOS Vectorworks 2026 Update 7
-  (`31, 7, 0, 1, 879357`) with the manual **MCP Run Job** trigger. The bundle
-  has not yet been installed in Claude Desktop.
+- The HDMI pilot's extracted MCPB exposed 65 tools over actual stdio. The
+  following public workflow controls ran on macOS Vectorworks 2026 Update 7
+  (`31, 7, 0, 1, 879357`) with the manual **MCP Run Job** trigger.
+- The HDMI MCPB was installed and enabled in Claude Desktop. A direct MCP
+  stdio check from the installed runtime listed the tools and reproduced
+  the full drawing inventory baseline. The Claude chat check was blocked
+  by the usage limit before tool execution.
 - The explicit `signal="HDMI"` control used two library Generic Devices with
   14 sockets and one original, natively attached `LINE` circuit. Public stage
   and authorize calls produced the exact worksheet selected in the native
@@ -1225,7 +1228,7 @@ reverted; both censuses ended at their baselines.
   and cleanup all returned `???`. Save, Close and Open again preserved the
   full census increase from 1 to 2, the identical original record, and the
   added circuit UUID. Both owned worksheet identities were absent.
-- The latest package repeat read the disposable real AV drawing copy:
+- The HDMI package repeat read the disposable real AV drawing copy:
   39 Devices, 345 sockets and 99 circuits. It traced two legs through the
   same uniquely resolved IO socket with `truncated=false`. Public staging
   on the active design layer refused the viewport census before creating
@@ -1242,3 +1245,24 @@ reverted; both censuses ended at their baselines.
   The original verified demo and real drawing copy were unchanged. This
   presentation check is separate from the original-record preservation
   controls above. [Grid and scale guidance](https://app-help.vectorworks.net/2026/eng/VW2026_Guide/ConnectCAD/Getting_started_with_ConnectCAD.htm)
+
+### Public LINE workflow (2026-12-10)
+
+- On macOS Vectorworks 2026 Update 7 (31.7.0, build 879357), the public
+  `signal="LINE"` workflow staged and authorized a worksheet for an unused
+  OUT-to-IN pair in a disposable drawing. The selected worksheet and the
+  invocation receipt matched the authorization before OK. The operator
+  observed the picker dismiss after submission.
+- The extracted MCPB verified one added LINE Circuit. An independent wheel
+  server replay of verification for the same submission returned the same
+  circuit UUID. Cleanup removed the staging worksheet. After Save, Close,
+  and Open, the Circuit census went from two original records to three.
+  Both original records were identical. The added circuit kept its UUID,
+  LINE signal, and exact device and socket endpoints. Its record showed one
+  attachment at each end and both internal endpoint IDs blank. The staging
+  worksheet was absent by name and UUID, and the original worksheet was
+  preserved.
+- In a separate control drawing, requesting HDMI on LINE sockets was refused
+  before creating a worksheet. Changing only the destination signal from
+  LINE to HDMI after staging caused authorization to refuse. Cleanup removed
+  the owned worksheet and preserved the original worksheet and circuit records.
