@@ -11,6 +11,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 exec python3 -B -c '
+import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -108,12 +110,28 @@ def clients_stopped():
             raise RuntimeError("Quit Claude Desktop and Claude Code before setup")
 
 
+@contextmanager
+def setup_lease(user):
+    fd = os.open(user, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another vwmcp setup is already running for this user") from exc
+        opened, current = os.fstat(fd), user.lstat()
+        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError("The setup user directory changed before locking")
+        yield
+    finally:
+        os.close(fd)
+
+
 def interrupted(signum, frame):
     raise InterruptedError(f"Setup interrupted ({signal.Signals(signum).name})")
 
 
 def install():
-    user = Path.home()
+    user = Path.home().resolve(strict=True)
     raw_source = override("VWMCP_SOURCE")
     source = Path(raw_source)
     if not raw_source.isprintable() or not source.is_absolute() or source.suffix != ".whl":
@@ -138,7 +156,11 @@ def install():
         raise ValueError("VWMCP_HOME does not round-trip through the bridge setting")
     env = {"VWMCP_VW_VERSION": version, "VWMCP_HOME": str(selected)}
     clients_stopped()
+    with setup_lease(user):
+        configure(user, source, expected, server, env)
 
+
+def configure(user, source, expected, server, env):
     uvx = shutil.which("uvx")
     if uvx is None:
         local = user / ".local/bin/uvx"
@@ -183,8 +205,8 @@ def install():
                            check=True)
         verify_wheel(source, expected)
         clients_stopped()
-        subprocess.run([uvx, "--refresh", *command[1:], "install-plugin", "--vw-version", version,
-                        "--home", str(selected)], check=True)
+        subprocess.run([*command, "install-plugin", "--vw-version", env["VWMCP_VW_VERSION"],
+                        "--home", env["VWMCP_HOME"]], check=True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         for path in reversed(changed):
             try:

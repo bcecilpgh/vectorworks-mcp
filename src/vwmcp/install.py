@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+import unicodedata
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from importlib import resources
@@ -159,6 +160,43 @@ def _empty_stages(stack: ExitStack, home: Path):
     return root, tuple(members)
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _ancestors(path: Path):
+    return (path, *path.parents)
+
+
+def _storage_location(path: Path):
+    # Use the real ancestor's identity. Treat an unwritten case variant as a
+    # potential alias because the directory's name does not exist to stat yet.
+    missing = []
+    for ancestor in _ancestors(path):
+        identity = _identity(ancestor)
+        if identity is not None:
+            return identity, tuple(reversed(missing))
+        missing.append(unicodedata.normalize("NFD", ancestor.name.casefold()))
+    raise RepairError(f"Cannot resolve the filesystem containing {path}")
+
+
+def _reject_overlap(target: Path, homes: list[Path]) -> None:
+    protected = {}
+    for home in homes:
+        for name in (cc_state._ROOT, "connectcad-stages", "jobs", "results", "lib"):
+            directory = home / name
+            protected[_storage_location(directory)] = directory
+    for path in (target, *homes):
+        for ancestor in _ancestors(path):
+            overlap = protected.get(_storage_location(ancestor))
+            if overlap is not None:
+                raise RepairError(f"Repair path {path} overlaps protected storage at {overlap}")
+
+
 @contextmanager
 def repair(target: Path, selected: Path, default: Path, platform: str):
     """Exclude producers, menu claims and pickers for the whole Mac repair."""
@@ -166,9 +204,10 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
         yield Repair(target, selected, platform)
         return
     try:
-        target = _mac_target(target)
-        selected, payload = home_bytes(selected)
-        default, _ = home_bytes(default)
+        original_target, original_selected, original_default = target, selected, default
+        target = _mac_target(original_target)
+        selected, payload = home_bytes(original_selected)
+        default, _ = home_bytes(original_default)
         bridge = _bridge_snapshot(target)
         setting_path = target / HOME_FILE
         setting = queue_guard.setting(setting_path, default)
@@ -176,6 +215,9 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
         homes = sorted({selected, served})
         for home in homes:
             queue_guard.require_current(home)
+        _reject_overlap(target, homes)
+        checked_paths = {path for root in (target, default, *homes) for path in _ancestors(root)}
+        existing = {path: identity for path in checked_paths if (identity := _identity(path)) is not None}
         with ExitStack() as stack:
             lock_paths = {}
             home_identities = {}
@@ -197,12 +239,18 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
                 if (info.st_dev, info.st_ino) != identity:
                     raise RepairError(f"Jobs directory changed before locking: {home}")
                 leases[identity] = fd
-            if _mac_target(target) != target or _bridge_snapshot(target) != bridge:
+            if _mac_target(original_target) != target or _bridge_snapshot(target) != bridge:
                 raise RepairError(f"Bridge changed before repair: {target}")
+            if home_bytes(original_selected)[0] != selected:
+                raise RepairError(f"Selected bridge home changed before repair: {selected}")
+            if home_bytes(original_default)[0] != default:
+                raise RepairError(f"Default bridge home changed before repair: {default}")
+            for path, identity in existing.items():
+                if _identity(path) != identity:
+                    raise RepairError(f"Repair path identity changed before locking: {path}")
             if queue_guard.setting(setting_path, default) != setting:
                 raise RepairError(f"Bridge home setting changed before repair: {setting_path}")
-            if home_bytes(selected)[0] != selected:
-                raise RepairError(f"Selected bridge home changed before repair: {selected}")
+            _reject_overlap(target, homes)
             stage_root, empty_stages = None, ()
             for home in homes:
                 queue_guard.require_current(home)

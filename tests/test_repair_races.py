@@ -611,3 +611,113 @@ def test_installed_byte_verification_precedes_home_change(repair_world, monkeypa
     with pytest.raises(install.RepairError, match="Installed bytes differ.*queue_guard.py"):
         install.install_plugin(target, selected, platform="darwin")
     assert setting.read_bytes() == original
+
+
+@pytest.mark.parametrize("destination", ["home", "target"])
+@pytest.mark.parametrize("existing_stage", [False, True])
+def test_repair_overlap_preserves_stage_tree(repair_world, destination, existing_stage):
+    home, target, _, selected = repair_world
+    served = home / ".vwmcp"
+    stage_root = served / "connectcad-live"
+    stage = stage_root / "f2fe773e323c4508ba023af736522d2b"
+    if existing_stage:
+        stage.mkdir(mode=0o700, parents=True)
+        stage_root.chmod(0o700)
+    if destination == "home":
+        selected = stage
+    else:
+        target = stage / "vwmcp"
+    before = _inventory(home), _inventory(target), selected.exists()
+    with pytest.raises(install.RepairError, match="overlaps"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert (_inventory(home), _inventory(target), selected.exists()) == before
+
+
+def test_stage_overlap_through_case_variant(repair_world):
+    home, target, _, _ = repair_world
+    served = home / ".vwmcp"
+    served.mkdir()
+    probe = served / "CaseProbe"
+    probe.touch()
+    if not (served / "caseprobe").exists():
+        pytest.skip("case-sensitive filesystem")
+    before = _inventory(home)
+    with pytest.raises(install.RepairError, match="overlaps"):
+        install.install_plugin(target, served / "ConnectCAD-Live" / "protected", platform="darwin")
+    assert not target.exists() and _inventory(home) == before
+
+
+@pytest.mark.parametrize("which", ["default", "served-default", "selected", "target"])
+def test_repair_rereads_original_aliases(repair_world, tmp_path, monkeypatch, which):
+    home, target, _, selected = repair_world
+    initial, redirected = tmp_path / "initial", tmp_path / "redirected"
+    initial.mkdir()
+    (redirected / "jobs").mkdir(parents=True)
+    (redirected / "jobs" / "pending.json").write_bytes(b"protected pending job")
+    alias = home / ".vwmcp" if which in ("default", "served-default") else tmp_path / "alias"
+    alias.symlink_to(initial, target_is_directory=True)
+    if which == "default":
+        selected = None
+    elif which == "selected":
+        selected = alias
+    elif which == "target":
+        target = alias / "vwmcp"
+    jobs = queue_guard.jobs
+    moved = []
+
+    @contextlib.contextmanager
+    def redirect(*args, **kwargs):
+        if not moved:
+            alias.unlink()
+            alias.symlink_to(redirected, target_is_directory=True)
+            moved.append(True)
+        with jobs(*args, **kwargs) as fd:
+            yield fd
+
+    monkeypatch.setattr(queue_guard, "jobs", redirect)
+    before = _inventory(redirected)
+    with pytest.raises(install.RepairError, match="changed"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert moved and alias.resolve() == redirected
+    assert _inventory(redirected) == before
+    assert not target.exists() and not (initial / "vwmcp").exists()
+
+
+def test_empty_target_parent_exchange_is_detected(repair_world, monkeypatch):
+    _, target, _, selected = repair_world
+    parent = target.parent
+    parent.mkdir(parents=True)
+    saved = parent.with_name("saved Plug-ins")
+    jobs = queue_guard.jobs
+
+    @contextlib.contextmanager
+    def exchange(*args, **kwargs):
+        if not saved.exists():
+            parent.rename(saved)
+            parent.mkdir()
+        with jobs(*args, **kwargs) as fd:
+            yield fd
+
+    monkeypatch.setattr(queue_guard, "jobs", exchange)
+    with pytest.raises(install.RepairError, match="Repair path identity changed"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert saved.is_dir() and not target.exists()
+
+
+def test_late_protected_alias_refuses_publication(repair_world, monkeypatch):
+    home, target, _, selected = repair_world
+    served = home / ".vwmcp"
+    alias = served / "lib"
+    jobs = queue_guard.jobs
+
+    @contextlib.contextmanager
+    def introduce_alias(*args, **kwargs):
+        if not alias.is_symlink():
+            alias.symlink_to(selected, target_is_directory=True)
+        with jobs(*args, **kwargs) as fd:
+            yield fd
+
+    monkeypatch.setattr(queue_guard, "jobs", introduce_alias)
+    with pytest.raises(install.RepairError, match="overlaps"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert alias.resolve() == selected and not target.exists()

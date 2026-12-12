@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS setup sc
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install-macos.sh"
 
 _STUB = """
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 home = Path.home()
 name, *args = sys.argv[1:]
@@ -33,6 +34,15 @@ if name == "claude":
         if os.environ.get("CHANGE_REGISTERED_WHEEL"):
             Path(os.environ["VWMCP_SOURCE"]).write_bytes(b"changed during registration")
 if name == "uvx" and "install-plugin" in args:
+    if os.environ.get("UV_OFFLINE") == "1" and "--refresh" in args:
+        sys.exit(97)
+    if os.environ.get("SETUP_BARRIER"):
+        (home / "setup-entered").touch()
+        until = time.monotonic() + 12
+        while not (home / "setup-release").exists():
+            if time.monotonic() >= until:
+                sys.exit(98)
+            time.sleep(.025)
     if os.environ.get("FAIL_INSTALL"):
         sys.exit(96)
     (home / "bridge-installed").touch()
@@ -125,11 +135,12 @@ def test_setup_rejects_unqualified_wheel(setup, change):
 
 def test_setup_passes_identical_qualified_inputs(setup):
     _, home, desktop, _, wheel, stubs, env = setup
+    env["UV_OFFLINE"] = "1"
     result = _run(setup)
     assert result.returncode == 0, result.stderr
     calls = _calls(home)
     bridge, = [call for call in calls if call[0] == "uvx"]
-    assert bridge == ["uvx", "--refresh", "--from", str(wheel), "vwmcp", "install-plugin",
+    assert bridge == ["uvx", "--from", str(wheel), "vwmcp", "install-plugin",
                       "--vw-version", "2027", "--home", env["VWMCP_HOME"]]
     registered = json.loads(desktop.read_bytes())["mcpServers"]["vectorworks-2027"]
     assert registered == {
@@ -197,3 +208,98 @@ def test_setup_rejects_malformed_config_before_changes(setup):
     assert not (home / "calls.jsonl").exists()
     assert set(desktop.parent.iterdir()) == {desktop}
     assert (desktop.read_bytes(), code.read_bytes()) == before
+
+
+_ROLLBACK_GATE = """
+import os, sys, time
+from pathlib import Path
+
+replace = os.replace
+home = Path.home()
+desktop = home / "Library/Application Support/Claude/claude_desktop_config.json"
+
+def paused(source, destination):
+    if (os.environ.get("PAUSE_ROLLBACK") and Path(destination) == desktop
+            and "first" not in Path(source).read_text()):
+        (home / "setup-entered").touch()
+        until = time.monotonic() + 12
+        while not (home / "setup-release").exists():
+            if time.monotonic() >= until:
+                sys.exit(98)
+            time.sleep(.025)
+    return replace(source, destination)
+
+os.replace = paused
+exec(sys.argv[-1])
+"""
+
+
+@pytest.mark.parametrize("phase", ["install", "rollback"])
+def test_concurrent_setups_do_not_change_configuration_inside_another_transaction(setup, phase):
+    root, home, desktop, code, _, stubs, env = setup
+    original = desktop.read_bytes(), code.read_bytes()
+    if phase == "install":
+        pause = {"SETUP_BARRIER": "1"}
+    else:
+        gate = root / "rollback.py"
+        gate.write_text(_ROLLBACK_GATE)
+        python, source = map(shlex.quote, (sys.executable, str(gate)))
+        (stubs / "python3").write_text(f'#!/bin/bash\nexec {python} -B {source} "$@"\n')
+        pause = {"PAUSE_ROLLBACK": "1", "FAIL_INSTALL": "1"}
+    first_env = {**env, **pause, "SERVER_NAME": "first"}
+    contender_env = {**env, "SERVER_NAME": "contender", "FAIL_INSTALL": "1"}
+    command = ["/bin/bash", str(SCRIPT)]
+    first = subprocess.Popen(command, cwd=root, env=first_env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        until = time.monotonic() + 10
+        while not (home / "setup-entered").exists() and first.poll() is None and time.monotonic() < until:
+            time.sleep(.025)
+        assert (home / "setup-entered").is_file()
+        current = desktop.read_bytes()
+        called = _calls(home)
+        contender = subprocess.run(command, cwd=root, env=contender_env, text=True,
+                                   capture_output=True, timeout=8)
+        assert contender.returncode != 0
+        assert "setup is already running" in contender.stderr
+        assert desktop.read_bytes() == current and _calls(home) == called
+    finally:
+        (home / "setup-release").touch()
+        first_out, first_err = first.communicate(timeout=10)
+    if phase == "install":
+        assert first.returncode == 0, (first_out, first_err)
+        assert "first" in json.loads(desktop.read_bytes())["mcpServers"]
+        assert (home / "bridge-installed").exists()
+    else:
+        assert first.returncode != 0, (first_out, first_err)
+        assert (desktop.read_bytes(), code.read_bytes()) == original
+        assert not (home / "bridge-installed").exists()
+
+
+def test_setup_lease_refuses_exchanged_user_directory(setup):
+    root, home, desktop, code, _, stubs, _ = setup
+    original = desktop.read_bytes(), code.read_bytes()
+    exchanged = home.with_name("original user")
+    gate = root / "exchange.py"
+    gate.write_text("""
+import fcntl, sys
+from pathlib import Path
+
+flock = fcntl.flock
+home = Path.home()
+
+def exchange(fd, operation):
+    flock(fd, operation)
+    home.rename(home.with_name("original user"))
+    home.mkdir()
+
+fcntl.flock = exchange
+exec(sys.argv[-1])
+""")
+    python, source = map(shlex.quote, (sys.executable, str(gate)))
+    (stubs / "python3").write_text(f'#!/bin/bash\nexec {python} -B {source} "$@"\n')
+    result = _run(setup)
+    assert result.returncode != 0 and "setup user directory changed" in result.stderr
+    assert list(home.iterdir()) == []
+    assert ((exchanged / desktop.relative_to(home)).read_bytes(),
+            (exchanged / code.relative_to(home)).read_bytes()) == original
