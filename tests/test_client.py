@@ -258,3 +258,17 @@ def test_not_claimed_message_names_mcp_listen_on_windows(root, fake_vs):
     b.platform = "darwin"
     assert "MCP Listen" not in b._not_claimed_message()
     assert "MCP Run Job" in b._not_claimed_message()
+
+
+def test_non_mac_housekeeping_still_removes_old_temporaries(root, monkeypatch):
+    import time
+
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: False)
+    client = Bridge(root, trigger=lambda: None)
+    for directory in (client.jobs, client.results):
+        directory.mkdir(parents=True)
+        (directory / "sample.tmp").touch()
+    assert client.housekeep(now=time.time() + 7200) == 2
+    assert list(client.jobs.iterdir()) == list(client.results.iterdir()) == []

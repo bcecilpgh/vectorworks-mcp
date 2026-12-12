@@ -9,12 +9,12 @@ from vwmcp import documents
 
 @pytest.fixture
 def fake_vw(monkeypatch, tmp_path):
-    monkeypatch.setattr(documents, "STATE", tmp_path / "paths.json")
+    monkeypatch.setattr(documents, "DEFAULT_ROOT", tmp_path / "paths")
     saved = tmp_path / "plan.vwx"
     saved.write_text("x")
     state = {"windows": ["Ohne Titel 3", "", "Window", "plan.vwx", "Ohne Titel 3"]}
 
-    def fake(script, *args):
+    def fake(script, *args, root=None):
         if args:  # open <path>: an open document comes to the front, a closed file opens
             name = os.path.basename(args[0])  # Windows paths use backslashes
             if name in state["windows"]:
@@ -54,7 +54,7 @@ def test_open_document_accepts_the_converted_copy_of_an_older_file(fake_vw, tmp_
     old.write_text("x")
     state = {"windows": ["plan.vwx"]}
 
-    def fake(script, *args):
+    def fake(script, *args, root=None):
         if args:
             state["windows"].insert(0, "show_v2027.vwx")  # Vectorworks converts and renames
             return "ok"

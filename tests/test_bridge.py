@@ -1,6 +1,8 @@
 import json
 import time
 
+import pytest
+
 import vwmcp_bridge as bridge
 
 
@@ -100,7 +102,11 @@ def test_corrupt_job_file_does_not_wedge_the_queue(root, fake_vs):
     assert list((root / "jobs").iterdir()) == []
 
 
-def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypatch):
+@pytest.mark.parametrize("mac", [True, False])
+def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypatch, mac):
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: mac)
     other = tmp_path / "vwmcp-2027"
     monkeypatch.setattr(bridge, "HOME_FILE", str(tmp_path / "vwmcp_home.txt"))
     assert bridge.configured_root() == bridge.DEFAULT_ROOT
@@ -110,14 +116,16 @@ def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypa
     assert bridge.run_pending(vs_module=fake_vs) == 1
     assert read_result(other, "h1")["value"] == "from 2027"
     (tmp_path / "vwmcp_home.txt").write_text("~/.vwmcp-x\n")
-    assert bridge.configured_root().endswith("/.vwmcp-x") and "~" not in bridge.configured_root()
+    if mac:
+        with pytest.raises(queue_guard.QueueError, match="absolute"):
+            bridge.configured_root()
+    else:
+        assert bridge.configured_root().endswith("/.vwmcp-x") and "~" not in bridge.configured_root()
 
 
 # ---------------------------------------------------------------- checked vs
 
 import types
-
-import pytest
 
 
 def _fn(doc, impl=None):

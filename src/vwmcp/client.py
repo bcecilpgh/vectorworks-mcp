@@ -32,6 +32,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from vwmcp import queue_guard
+
 DEFAULT_ROOT = Path(os.environ.get("VWMCP_HOME", Path.home() / ".vwmcp"))
 # Result wait after Vectorworks took the job (long inserts are fine).
 DEFAULT_TIMEOUT = float(os.environ.get("VWMCP_TIMEOUT", "120"))
@@ -69,6 +71,12 @@ class BridgeError(RuntimeError):
     """The bridge could not deliver a job or its result."""
 
     never_ran = False  # True: the job never ran in Vectorworks, nothing changed
+
+
+class BridgeBusy(BridgeError):
+    """The picker, repair, or outstanding work prevented publication."""
+
+    never_ran = True
 
 
 class BridgeTimeout(BridgeError):
@@ -143,9 +151,23 @@ class Bridge:
 
     supports_guard = supports_libs
 
+    @contextlib.contextmanager
+    def _jobs(self):
+        try:
+            with queue_guard.sender(self.root):
+                yield
+        except queue_guard.QueueBusy as exc:
+            raise BridgeBusy(str(exc)) from exc
+        except queue_guard.QueueError as exc:
+            raise BridgeError(str(exc)) from exc
+
     def lib_ref(self, name: str, source: str) -> dict:
         """Reference to a helper library: written once to <root>/lib/<sha>.py;
         the bridge compiles it once per Vectorworks session."""
+        with self._lock, self._jobs():
+            return self._lib_ref(name, source)
+
+    def _lib_ref(self, name: str, source: str) -> dict:
         sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
         path = self.libdir / f"{sha}.py"
         ref = self._libs.get(sha)
@@ -161,10 +183,16 @@ class Bridge:
     def housekeep(self, now: float | None = None) -> int:
         """Remove leftovers: results nobody read, cancelled jobs, temp files
         older than an hour; helper libraries not used for a week."""
+        with self._lock, self._jobs():
+            return self._housekeep_files(now)
+
+    def _housekeep_files(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
         removed = 0
-        for folder, pattern in ((self.results, "*.json"), (self.results, "*.tmp"),
-                                (self.jobs, "*.cancelled"), (self.jobs, "*.tmp")):
+        leftovers = [(self.results, "*.json"), (self.jobs, "*.cancelled")]
+        if not queue_guard.on_mac():
+            leftovers.extend(((self.results, "*.tmp"), (self.jobs, "*.tmp")))
+        for folder, pattern in leftovers:
             for p in folder.glob(pattern) if folder.is_dir() else ():
                 with contextlib.suppress(OSError):
                     if now - p.stat().st_mtime > STALE_AFTER and not is_protected_job_artifact(p):
@@ -185,7 +213,7 @@ class Bridge:
             check: bool = True, document: dict | None = None, allow_dialogs: bool = False, *,
             before_prepare: Callable[[str], None] | None = None,
             before_publish: Callable[[str], None] | None = None,
-            retain_result: bool = False) -> dict:
+            retain_result: bool = False, circuit: bool = False) -> dict:
         """Run code inside Vectorworks; return the bridge's result dict.
         libs: helper libraries (lib_ref) executed before the code.
         check: let the bridge check every vs.* call (types, safety).
@@ -195,27 +223,32 @@ class Bridge:
         The optional tracking hooks run on either side of durable job
         preparation. retain_result keeps the raw result for reconciliation."""
         timeout = self.timeout if timeout is None else timeout
-        with self._lock:
-            if time.time() - self._housekept > 600:
-                with contextlib.suppress(OSError):
-                    self.housekeep()
-            res = self._run_locked(code, timeout, libs, check, document, allow_dialogs,
-                                   before_prepare, before_publish, retain_result)
+        with self._lock, self._jobs():
+            admit = circuit and queue_guard.on_mac()
+            with queue_guard.admission(self.root) if admit else contextlib.nullcontext():
+                if admit:
+                    queue_guard.require_idle(self.root)
+                if time.time() - self._housekept > 600:
+                    with contextlib.suppress(OSError):
+                        self._housekeep_files()
+                job_path, created = self._publish(code, libs, check, document, allow_dialogs,
+                                                  before_prepare, before_publish, retain_result)
+            tracked = retain_result or before_prepare is not None or before_publish is not None
+            res = self._await_result(job_path, created, timeout, tracked, retain_result, circuit)
         err = res.get("error") or ""
         if err.startswith("WrongDocument:"):
             raise WrongDocument(err[len("WrongDocument:"):].strip())
         return res
 
-    def _run_locked(self, code: str, timeout: float, libs: list[dict] | None, check: bool,
-                    document: dict | None, allow_dialogs: bool,
-                    before_prepare: Callable[[str], None] | None,
-                    before_publish: Callable[[str], None] | None,
-                    retain_result: bool) -> dict:
+    def _publish(self, code: str, libs: list[dict] | None, check: bool,
+                 document: dict | None, allow_dialogs: bool,
+                 before_prepare: Callable[[str], None] | None,
+                 before_publish: Callable[[str], None] | None,
+                 retain_result: bool) -> tuple[Path, float]:
         self.jobs.mkdir(parents=True, exist_ok=True)
         self.results.mkdir(parents=True, exist_ok=True)
         job_id = self._new_job_id()
         job_path = self.jobs / f"{job_id}.json"
-        result_path = self.results / f"{job_id}.json"
         created = time.time()
         # ttl: the bridge refuses jobs older than this (orphans of a crashed
         # server); generous, so it never refuses a job we still wait for.
@@ -246,6 +279,12 @@ class Bridge:
         if tracked:
             sync_directory(self.jobs)
 
+        return job_path, created
+
+    def _await_result(self, job_path: Path, created: float, timeout: float,
+                      tracked: bool, retain_result: bool, circuit: bool) -> dict:
+        job_id = job_path.stem
+        result_path = self.results / job_path.name
         t0 = time.monotonic()
         try:
             self.trigger()
@@ -303,7 +342,7 @@ class Bridge:
             time.sleep(self.poll_interval)
 
         msg = f"Vectorworks is still working on this request after {timeout:g}s. "
-        if tracked:
+        if circuit or tracked:
             msg += "Reconcile the stage before submitting another job."
         else:
             msg += ("It keeps running there; its result will be discarded. Check Vectorworks "

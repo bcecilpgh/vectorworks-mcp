@@ -4,9 +4,11 @@ from pathlib import Path
 import pytest
 import vwmcp_bridge
 
-from vwmcp import app
+from vwmcp import app, documents
 from vwmcp.tools import generic as server
 from vwmcp.client import Bridge
+
+_REAL_LIST_DOCUMENTS = documents.list_documents
 
 
 class Runner:
@@ -57,7 +59,7 @@ def no_applescript(monkeypatch):
     from vwmcp import documents
 
     monkeypatch.setattr(documents, "list_documents",
-                        lambda: {"documents": ["Plot.vwx", "Other.vwx"], "active": "Plot.vwx", "paths": {}})
+                        lambda *, root: {"documents": ["Plot.vwx", "Other.vwx"], "active": "Plot.vwx", "paths": {}})
 
 
 @pytest.fixture(autouse=True)
@@ -195,7 +197,7 @@ def test_ping_lists_open_documents():
 def test_ping_document_listing_failure_is_soft(monkeypatch):
     from vwmcp import documents
 
-    def boom():
+    def boom(*, root):
         raise documents.DocumentsError("osascript failed")
 
     monkeypatch.setattr(documents, "list_documents", boom)
@@ -374,3 +376,54 @@ def test_exec_python_can_allow_dialogs(bridge_with_fake, monkeypatch):
     seen.clear()
     server.vw_exec_python("1", modifies_document=False, allow_dialogs=True)  # raw path (_run_raw)
     assert seen["allow_dialogs"] is True
+
+
+@pytest.mark.parametrize("operation", ["ping", "list", "open", "switch"])
+def test_document_tools_use_configured_bridge_home(operation, root, tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from vwmcp import queue_guard
+
+    default = tmp_path / "different-home"
+    (default / "jobs").mkdir(parents=True)
+    (root / "jobs").mkdir(parents=True)
+    drawing = tmp_path / "Plot.vwx"
+    drawing.touch()
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    monkeypatch.setattr(documents, "DEFAULT_ROOT", default)
+    monkeypatch.setattr(documents, "list_documents", _REAL_LIST_DOCUMENTS)
+    requests, remembered = [], []
+    real_remember = documents.remember
+
+    def forbidden(*args, **kwargs):
+        requests.append(args)
+        pytest.fail("sent a document event while the actual bridge home was locked")
+
+    def remember(name, path, *, root):
+        remembered.append(root)
+        return real_remember(name, path, root=root)
+
+    monkeypatch.setattr(documents, "remember", remember)
+    monkeypatch.setattr(documents.subprocess, "run", forbidden)
+    monkeypatch.setattr(server, "vw", lambda *a: {"name": "Plot.vwx", "path": str(drawing)})
+    monkeypatch.setattr(server, "_run_raw", lambda code: {
+        "ok": True, "value": {"version": "31.7.0", "build": 879357, "document": "Plot.vwx"},
+        "bridge_version": app.EXPECTED_BRIDGE_VERSION,
+    })
+
+    with queue_guard.jobs(root, exclusive=True):
+        if operation == "ping":
+            assert "busy" in server.vw_ping()["documents_error"]
+            assert remembered == []
+        else:
+            call = {
+                "list": server.vw_list_documents,
+                "open": lambda: server.vw_open_document(str(drawing)),
+                "switch": lambda: server.vw_switch_document(str(drawing)),
+            }[operation]
+            with pytest.raises(ToolError, match="busy"):
+                call()
+            assert remembered == [root]
+    assert requests == []
+    assert not (default / "document_paths.json").exists()
+    assert not (root / "document_paths.json").exists()

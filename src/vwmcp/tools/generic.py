@@ -87,7 +87,7 @@ def vw_ping() -> dict:
     if warnings:
         out["warning"] = " ".join(warnings)
     try:
-        out["documents"] = documents.list_documents()["documents"]
+        out["documents"] = documents.list_documents(root=app.get_bridge().root)["documents"]
     except Exception as e:  # noqa: BLE001  (AppleScript trouble must not fail a ping)
         out["documents_error"] = str(e)
     return out
@@ -283,11 +283,11 @@ def vw_lint(
     return report
 
 
-def _remember_active() -> None:
+def _remember_active(root: Path) -> None:
     """Note the active document's path (Vectorworks' AppleScript doesn't report it)."""
     try:
         info = vw("document_info")
-        documents.remember(info.get("name", ""), info.get("path", ""))
+        documents.remember(info.get("name", ""), info.get("path", ""), root=root)
     except Exception:
         pass  # a dialog may be open; listing still works without it
 
@@ -302,9 +302,10 @@ def vw_list_documents() -> dict:
     active document, so call this at session start and before writes; switch
     with vw_switch_document. Fails with "No document is open" when only the
     start screen shows."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        return documents.list_documents()
+        return documents.list_documents(root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
 
@@ -322,12 +323,13 @@ def vw_switch_document(
     afterwards by reading the front window's name. All other tools act on the
     active document, so use this before writing when vw_list_documents shows
     the wrong one in front. Returns {active, switched, documents}."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        out = documents.switch_document(name)
+        out = documents.switch_document(name, root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
-    _remember_active()
+    _remember_active(root)
     return out
 
 
@@ -347,12 +349,13 @@ def vw_open_document(
     converted in memory on open (it stays unsaved until the user saves it).
     Other open documents stay open. Returns {active, opened, documents,
     seconds}; fails with what is in front when the window does not appear."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        out = documents.open_document(path, wait=wait)
+        out = documents.open_document(path, wait=wait, root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
-    _remember_active()
+    _remember_active(root)
     return out
 
 

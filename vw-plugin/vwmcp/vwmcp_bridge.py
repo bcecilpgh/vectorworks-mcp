@@ -34,6 +34,7 @@ import sys
 import time
 import traceback
 import types
+from pathlib import Path
 
 BRIDGE_VERSION = "0.2.1"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
@@ -53,7 +54,22 @@ except NameError:  # pragma: no cover - exec'd without a file
 _CACHE = globals().get("_CACHE") or {"tables": None, "tables_key": None, "libs": {}}
 
 
+def _mac_queue_guard():
+    if __package__:
+        if sys.platform != "darwin":
+            return None
+        from . import queue_guard
+        if Path(queue_guard.__file__).resolve() != Path(__file__).resolve().with_name("queue_guard.py"):
+            raise ImportError("The installed bridge requires its sibling queue_guard.py")
+    else:
+        from vwmcp import queue_guard
+    return queue_guard if queue_guard.on_mac() else None
+
+
 def configured_root():
+    guard = _mac_queue_guard()
+    if guard is not None:
+        return str(guard.setting(Path(HOME_FILE), Path(DEFAULT_ROOT))[2])
     try:
         with open(HOME_FILE, encoding="utf-8") as f:
             text = f.read().strip()
@@ -414,16 +430,52 @@ def _run_job(job, res, out, vs_module):
 def run_pending(root=None, vs_module=None, max_jobs=1):
     """Run up to max_jobs queued jobs. Returns the number run. `root` defaults
     to the folder named in vwmcp_home.txt beside this file, else ~/.vwmcp."""
+    guard = _mac_queue_guard()
+    if guard is None:
+        return _run_pending(configured_root() if root is None else root, vs_module, max_jobs)
+    try:
+        setting_path, default = Path(HOME_FILE), Path(DEFAULT_ROOT)
+        # Only the top-level offline harness may inject an explicit Mac home.
+        selected = None
+        if root is None or __package__:
+            selected = guard.setting(setting_path, default)
+            if root is not None and Path(root).resolve() != selected[2]:
+                raise guard.QueueError("Explicit bridge home differs from the installed setting")
+            root = selected[2]
+        with guard.sender(Path(root), create=False):
+            if selected is not None and guard.setting(setting_path, default) != selected:
+                raise guard.QueueError("Bridge home setting changed before queue claim")
+            return _run_pending(root, vs_module, max_jobs, guard)
+    except guard.JobsAbsent:
+        return 0
+    except guard.QueueError as exc:
+        _queue_diagnostic(exc)
+        return 0
+
+
+def _queue_diagnostic(exc):
+    print("Vectorworks MCP queue: %s" % exc, file=sys.stderr)
+
+
+def _run_pending(root, vs_module, max_jobs, guard=None):
     if vs_module is None:
         import vs as vs_module  # only importable inside Vectorworks
-    root = str(configured_root() if root is None else root)
+    root = str(root)
     jobs_dir = os.path.join(root, "jobs")
     results_dir = os.path.join(root, "results")
     os.makedirs(results_dir, exist_ok=True)
 
     ran = 0
     while ran < max_jobs:
-        claimed = _claim_oldest(jobs_dir)
+        if guard is None:
+            claimed = _claim_oldest(jobs_dir)
+        else:
+            try:
+                with guard.admission(Path(root)):
+                    claimed = _claim_oldest(jobs_dir)
+            except guard.QueueError as exc:
+                _queue_diagnostic(exc)
+                break
         if claimed is None:
             break
         ran += 1
