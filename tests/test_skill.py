@@ -90,3 +90,18 @@ def test_macos_extension_uses_a_qualified_fork_bundle():
     extension = text.split("### Alternative: Claude Desktop extension", 1)[1].split("\n## ", 1)[0]
     assert "/releases" not in extension
     assert "qualified fork" in extension and "${HOME}/.vwmcp" in extension
+
+
+def test_shipped_readme_has_the_complete_cutover():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "## Upgrade or roll back ConnectCAD" in readme
+    cutover = readme.split("## Upgrade or roll back ConnectCAD", 1)[1].split("\n## ", 1)[0]
+    upgrade, rollback = (" ".join(section.split()) for section in cutover.split("### Roll back", 1))
+    assert "#upgrade-or-roll-back-connectcad" in readme.split("## Tools", 1)[0]
+    assert "Before any recovery call" in upgrade and "private offline snapshot outside the bridge home" in upgrade
+    assert upgrade.index("Compare paths and SHA-256 hashes") < upgrade.index("use the generating build")
+    assert "database and sidecars" in upgrade and "stale and protected results" in upgrade
+    assert "protection markers" in upgrade and "archive the settled state separately" in upgrade
+    assert "Disable old clients and launchers" in upgrade and "${HOME}/.vwmcp" in upgrade
+    assert "drain the new queue and stages" in rollback and "server, bridge and home together" in rollback
+    assert "restart Vectorworks and the clients" in rollback

@@ -133,5 +133,21 @@ def test_package_parity(tmp_path):
     with zipfile.ZipFile(out) as archive:
         members = archive.namelist()
         assert len(members) == len(set(members))
-        packaged_sources = {name: archive.read(name) for name in members if name != "manifest.json"}
-    assert packaged_sources == expected_sources and removed_members.isdisjoint(members)
+        assert removed_members.isdisjoint(members)
+        assert set(members) == expected_sources.keys() | {"manifest.json"}
+        for name, expected in expected_sources.items():
+            assert archive.read(name) == expected, name
+
+
+def test_bundled_upgrade_instructions_preserve_evidence_first(tmp_path):
+    out = build_mcpb.build(tmp_path)
+    with zipfile.ZipFile(out) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        summary = manifest["long_description"]
+        before_repair, _, _ = summary.partition("check the Vectorworks MCP setup")
+        assert "Before any recovery call" in before_repair and "private offline snapshot" in before_repair
+        assert "this bundle's README.md" in summary
+        assert "documentation" not in manifest
+        readme = archive.read("README.md").decode("utf-8")
+        assert "## Upgrade or roll back ConnectCAD" in readme
+        assert "Before any recovery call" in readme

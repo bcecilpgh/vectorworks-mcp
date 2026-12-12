@@ -67,7 +67,7 @@ bridge and **MCP Run Job** in the Vectorworks user Plug-ins folder. Keep
 the stdio server and installed bridge on the same home. If setup fails,
 keep the clients stopped and restore the known matching configuration and
 bridge from the backups and retained build before restarting.
-[ConnectCAD upgrade and rollback](docs/claude-config.md#connectcad-bridge-home)
+[ConnectCAD upgrade and rollback](#upgrade-or-roll-back-connectcad)
 
 ### 2. Put "MCP Run Job" in a menu (once, 1 minute)
 
@@ -122,8 +122,9 @@ build you intend to install. If you build from source, use
 `uv run python scripts/build-mcpb.py` from the matching checkout and
 qualify the output before use. Keep bundles for different digests in
 separate directories. The extension uses `${HOME}/.vwmcp`. Complete any
-ConnectCAD cutover for that home before installing the bundle. Open the
-bundle in Claude Desktop, select the Vectorworks version, and then run
+[ConnectCAD cutover](#upgrade-or-roll-back-connectcad) for that home before
+installing the bundle. Open the bundle in Claude Desktop, select the
+Vectorworks version, and then run
 `vw_doctor(fix=True)` from that server with the bridge idle. Add
 **MCP Run Job** to a menu and restart Vectorworks. Claude Code uses the
 wheel setup above.
@@ -276,7 +277,7 @@ or the drawing is uncertain, inspect and resolve the drawing manually.
 After resolution and with every writer stopped, privately archive the
 stuck record and script outside the bridge home. Preserve evidence on
 disk or setting failures and repair the matching setup before resuming.
-[Upgrade, rollback and recovery](docs/claude-config.md#connectcad-bridge-home)
+[Upgrade and rollback](#upgrade-or-roll-back-connectcad)
 
 ### Earlier native measurements
 
@@ -290,6 +291,40 @@ a disposable drawing. The extracted MCPB and an independent wheel server
 verified the same Circuit UUID. Save and reopen preserved that UUID and the
 original circuits. The staging worksheet was absent.
 [LINE native verification](docs/vs-notes.md#public-line-workflow-2026-12-10)
+
+## Upgrade or roll back ConnectCAD
+
+1. Close the picker and stop Claude clients, triggers, Doctor, the menu
+   bridge and any other writers. Before any recovery call, make a private
+   offline snapshot outside the bridge home. Capture the untouched database
+   and sidecars, queued and temporary jobs, stale and protected results,
+   protection markers, launchers and home settings. Compare paths and
+   SHA-256 hashes to the quiescent source. Stop if files are missing or
+   changing. The first recovery call can prune stale results, and settlement
+   can remove protection markers.
+2. After verifying the snapshot, use the generating build with its original
+   bridge home, drawing and layer to reconcile issued work, settle jobs and
+   finish active stages. Keep the original snapshot intact. Stop that
+   build's writers again, confirm the picker is closed and no jobs or stages
+   remain active, then archive the settled state separately. If any result
+   or ownership remains uncertain, keep the home with the generating build
+   and stop the cutover. Preserve prior LINE evidence with its LINE-aware
+   build for later inspection.
+3. Disable old clients and launchers. Take the accounted-for legacy files
+   out of service offline while preserving the archives and unrelated data.
+   The new macOS pair refuses a home with a legacy `connectcad-stages`
+   directory before touching the queue. Keep one canonical absolute home
+   across the server, CLI, installer, menu bridge and launcher. The MCPB uses
+   `${HOME}/.vwmcp` by default. Install the matching bridge and server in
+   the clean setup, then restart Vectorworks and both clients.
+
+### Roll back
+
+Close the picker and drain the new queue and stages with the matching
+build. Stop its writers and preserve a verified private copy of that
+state outside the bridge home. If the queue, stage outcome or ownership
+remains uncertain, stop and resolve it with the generating build. Restore
+the matching earlier server, bridge and home together, then restart Vectorworks and the clients.
 
 ## Skills for Claude
 

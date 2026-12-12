@@ -69,22 +69,21 @@ def manifest() -> dict:
         "description": "Lets Claude read and edit the open Vectorworks document: lighting devices, "
                        "positions, truss, stage decks, hookups, ConnectCAD schematics, and more.",
         "long_description": (
-            "Mac-native MCP server for Vectorworks Spotlight (2026 and 2027). After installing, "
-            "ask Claude to \"check the Vectorworks MCP setup\": it installs the small bridge into your "
+            "Mac-native MCP server for Vectorworks Spotlight (2026 and 2027). For upgrades, close the "
+            "picker and stop all writers. Before any recovery call, make and verify a private offline "
+            "snapshot of the original bridge home. Follow upgrade and rollback in this bundle's README.md. "
+            "For a new install, ask Claude to \"check the Vectorworks MCP setup\": it installs the small bridge into your "
             "Vectorworks Plug-ins folder. Then drag the 'MCP Run Job' command into a menu once "
             "(Tools > Workspaces > Edit Current Workspace > Menus) and restart Vectorworks. "
             "Use vw_revert_last to undo journaled edits one call at a time. "
             "For a ready ConnectCAD circuit stage, open the returned script in Vectorworks with "
             "Tools > Plug-ins > Run Script. Confirm the exact worksheet or cancel. Keep bridge jobs "
             "idle until dismissal, then verify the drawing by stage ID, including after Cancel. "
-            "Use vw_connectcad_circuit_stage with action=cleanup to remove the owned worksheet. "
-            "For upgrades, drain the old workflow and follow the offline archive and matching-home "
-            "instructions in the project README before repairing the bridge."
+            "Use vw_connectcad_circuit_stage with action=cleanup to remove the owned worksheet."
         ),
         "author": {"name": "giorgiomoroder", "url": "https://github.com/giorgiomoroder"},
         "repository": {"type": "git", "url": "https://github.com/giorgiomoroder/vectorworks-mcp"},
         "homepage": "https://github.com/giorgiomoroder/vectorworks-mcp",
-        "documentation": "https://github.com/giorgiomoroder/vectorworks-mcp#readme",
         "support": "https://github.com/giorgiomoroder/vectorworks-mcp/issues",
         "license": "MIT",
         "keywords": ["vectorworks", "spotlight", "connectcad", "lighting", "cad", "stage", "mvr"],
