@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import importlib
 import os
 import select
 import subprocess
@@ -464,7 +465,7 @@ def test_stale_menu_refuses_even_with_same_canonical_home(guard, root, tmp_path,
 
 
 @pytest.mark.parametrize("failure", ["first", "lost-cancel", "refire"])
-def test_trigger_spawn_failure_preserves_job_outcome(guard, root, fake_vs, failure):
+def test_trigger_spawn_failure_preserves_job_outcome(guard, root, fake_vs, failure, bridge_clock):
     attempts = []
 
     def fail_or_claim(args, *, pass_fds):
@@ -476,8 +477,8 @@ def test_trigger_spawn_failure_preserves_job_outcome(guard, root, fake_vs, failu
         raise OSError("cannot start sender")
 
     trigger = _trigger(root, fail_or_claim)
-    client = Bridge(root, trigger=trigger, claim_timeout=.05, poll_interval=.002)
-    client.retrigger_after = .005
+    client = Bridge(root, trigger=trigger, claim_timeout=10, poll_interval=2)
+    client.retrigger_after = 4
     if failure == "lost-cancel":
         assert client.run("vs.calls.append('ran')")["ok"]
         assert fake_vs.calls == ["ran"]
@@ -489,10 +490,7 @@ def test_trigger_spawn_failure_preserves_job_outcome(guard, root, fake_vs, failu
         assert exc.value.never_ran
         assert len(list((root / "jobs").glob("*.cancelled"))) == 1
         assert fake_vs.calls == []
-    if failure == "refire":
-        assert len(attempts) >= 2
-    else:
-        assert len(attempts) == 1
+    assert len(attempts) == (3 if failure == "refire" else 1)
     assert _picker(guard, root) == "acquired"
 
 
@@ -800,3 +798,187 @@ def test_strict_setting_snapshot(guard, root, tmp_path, case):
     raw = os.fsencode(root) + b"\n"
     target.write_bytes(raw)
     assert guard.setting(target, default) == (True, raw, destination)
+
+
+def test_setting_refuses_replacement_between_lstat_and_open(guard, root, tmp_path, monkeypatch):
+    target = tmp_path / "vwmcp_home.txt"
+    new = tmp_path / "replacement"
+    other = tmp_path / "other"
+    target.write_bytes(os.fsencode(root))
+    new_bytes = os.fsencode(other)
+    new.write_bytes(new_bytes)
+    real_open = os.open
+
+    def replace_before_open(path, *args, **kwargs):
+        if path == target:
+            os.replace(new, target)
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", replace_before_open)
+        with pytest.raises(guard.QueueError, match="changed while opening"):
+            guard.setting(target, root)
+    assert not new.exists()
+    assert guard.setting(target, root) == (True, new_bytes, other)
+
+
+def test_setting_refuses_in_place_change_during_read(guard, root, tmp_path, monkeypatch):
+    target = tmp_path / "vwmcp_home.txt"
+    raw = os.fsencode(root)
+    target.write_bytes(raw)
+    real_fdopen = os.fdopen
+
+    @contextlib.contextmanager
+    def change_during_read(fd, *args, **kwargs):
+        with real_fdopen(fd, *args, **kwargs) as stream:
+            def read():
+                before = stream.read()
+                with target.open("ab") as changed:
+                    changed.write(b"\n")
+                return before
+            yield SimpleNamespace(fileno=stream.fileno, read=read)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", change_during_read)
+        with pytest.raises(guard.QueueError, match="changed while reading"):
+            guard.setting(target, root)
+    assert guard.setting(target, root) == (True, raw + b"\n", root)
+
+
+@pytest.mark.parametrize("invalid", ["relative", "dotdot", "double-root", "newline", "tab"])
+def test_parse_home_rejects_ambiguous_path(guard, root, tmp_path, invalid):
+    payloads = {
+        "relative": b"relative",
+        "dotdot": os.fsencode(tmp_path / "sub") + b"/../vwmcp",
+        "double-root": b"/" + os.fsencode(root),
+        "newline": os.fsencode(tmp_path / "odd\npath"),
+        "tab": os.fsencode(tmp_path / "odd\tpath"),
+    }
+    with pytest.raises(guard.QueueError, match="absolute"):
+        guard.parse_home(payloads[invalid])
+    assert guard.parse_home(os.fsencode(root) + b"\n") == root
+
+
+def test_setting_refuses_special_leaf_without_opening(guard, root, tmp_path, monkeypatch):
+    target = tmp_path / "vwmcp_home.txt"
+    target.symlink_to(tmp_path / "absent")
+    real_open = os.open
+
+    def forbid(path, *args, **kwargs):
+        if path == target:
+            pytest.fail("opened a nonregular setting")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", forbid)
+    with pytest.raises(guard.QueueError, match="not a regular file"):
+        guard.setting(target, root)
+
+
+def test_jobs_rejects_symlink_before_flock(guard, root, monkeypatch):
+    import fcntl
+
+    root.mkdir()
+    other = root / "other"
+    other.mkdir()
+    (root / "jobs").symlink_to(other, target_is_directory=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(fcntl, "flock", lambda *a: pytest.fail("flocked the symlink target"))
+        with pytest.raises(guard.QueueError, match="Cannot open queue directory"):
+            with guard.jobs(root, create=False):
+                pytest.fail("entered through a symlink")
+
+
+def test_result_directory_identity_change_fails_closed(guard, root, monkeypatch):
+    (root / "jobs").mkdir(parents=True)
+    results = root / "results"
+    results.mkdir()
+    real_scandir = os.scandir
+
+    @contextlib.contextmanager
+    def swap_results(fd):
+        if os.fstat(fd).st_ino == results.stat().st_ino:
+            results.rename(root / "previous")
+            results.mkdir()
+        with real_scandir(fd) as entries:
+            yield entries
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", swap_results)
+        with pytest.raises(guard.QueueError, match="identity changed"):
+            guard.require_idle(root)
+    assert (root / "previous").is_dir()
+    guard.require_idle(root)
+
+
+@pytest.fixture
+def embedded_package(tmp_path, monkeypatch):
+    """Import staged bridge and helper bytes inside a disposable Python package."""
+    from vwmcp import queue_guard
+
+    name = "task3_embedded"
+    directory = tmp_path / name
+    directory.mkdir()
+    (directory / "__init__.py").touch()
+    bridge_src = Path(menu.__file__).resolve()
+    guard_src = Path(queue_guard.__file__).resolve()
+    (directory / "vwmcp_bridge.py").write_bytes(bridge_src.read_bytes())
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def load(*, foreign=False):
+        helper = directory / "queue_guard.py"
+        if foreign:
+            outside = tmp_path / "queue_guard.py"
+            outside.write_bytes(guard_src.read_bytes())
+            helper.symlink_to(outside)
+        else:
+            helper.write_bytes(guard_src.read_bytes())
+        embedded = importlib.import_module(f"{name}.vwmcp_bridge")
+        sibling = importlib.import_module(f"{name}.queue_guard")
+        monkeypatch.setattr(embedded, "sys", SimpleNamespace(
+            platform="darwin", modules=sys.modules, stderr=sys.stderr))
+        monkeypatch.setattr(sibling, "on_mac", lambda: True)
+        assert Path(embedded.__file__).read_bytes() == bridge_src.read_bytes()
+        assert Path(sibling.__file__).read_bytes() == guard_src.read_bytes()
+        return embedded, sibling
+
+    try:
+        yield load
+    finally:
+        for module in (f"{name}.vwmcp_bridge", f"{name}.queue_guard", name):
+            sys.modules.pop(module, None)
+
+
+def test_embedded_bridge_rejects_helper_outside_its_package(embedded_package):
+    embedded, sibling = embedded_package(foreign=True)
+    actual = Path(sibling.__file__).resolve()
+    assert actual.parent != Path(embedded.__file__).parent
+    with pytest.raises(ImportError, match="sibling queue_guard"):
+        embedded._mac_queue_guard()
+
+
+def test_embedded_explicit_root_refusal_preserves_both_queues(
+    embedded_package, root, tmp_path, fake_vs, capsys,
+):
+    embedded, sibling = embedded_package()
+    assert embedded._mac_queue_guard() is sibling
+    configured = root
+    alternate = tmp_path / "explicit-root"
+    Path(embedded.HOME_FILE).write_text(str(configured) + "\n")
+    write_job(configured, "configured", "vs.calls.append('configured')", check=False)
+    write_job(alternate, "alternate", "vs.calls.append('alternate')", check=False)
+    assert embedded.run_pending(root=alternate, vs_module=fake_vs) == 0
+    assert "differs from the installed setting" in capsys.readouterr().err
+    assert fake_vs.calls == []
+    assert not (configured / "results").exists() and not (alternate / "results").exists()
+    assert [p.name for p in (configured / "jobs").iterdir()] == ["configured.json"]
+    assert [p.name for p in (alternate / "jobs").iterdir()] == ["alternate.json"]
+    assert embedded.run_pending(root=configured, vs_module=fake_vs) == 1
+    assert fake_vs.calls == ["configured"]
+
+
+def test_idle_distinguishes_missing_results_from_missing_jobs(guard, root):
+    root.mkdir()
+    with pytest.raises(guard.QueueError, match="Cannot inspect queue directory"):
+        guard.require_idle(root)
+    (root / "jobs").mkdir()
+    guard.require_idle(root)

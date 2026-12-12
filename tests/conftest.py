@@ -67,3 +67,20 @@ def fake_vs():
 @pytest.fixture
 def root(tmp_path):
     return tmp_path / "vwmcp"
+
+
+@pytest.fixture
+def bridge_clock(monkeypatch):
+    """Advance only the bridge client's clock at its polling boundary."""
+    tick = 0
+    wall_start = client.time.time()
+
+    def sleep(seconds):
+        nonlocal tick
+        assert seconds > 0
+        tick += seconds
+
+    clock = types.SimpleNamespace(monotonic=lambda: tick, time=lambda: wall_start + tick,
+                                  time_ns=lambda: int((wall_start + tick) * 10**9), sleep=sleep)
+    monkeypatch.setattr(client, "time", clock)
+    return clock

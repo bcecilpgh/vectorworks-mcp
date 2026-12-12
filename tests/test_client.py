@@ -169,13 +169,22 @@ def test_unclaimed_job_is_cancelled_by_rename_and_never_ran(root, fake_vs):
     assert vwmcp_bridge.run_pending(root, vs_module=fake_vs) == 0
 
 
-def test_trigger_is_refired_while_unclaimed(root, fake_vs):
-    t = CountingTrigger()
-    b = make_bridge(root, t, claim_timeout=0.3, timeout=1)
-    b.retrigger_after = 0.05
-    with pytest.raises(BridgeTimeout):
+def test_trigger_is_refired_while_unclaimed(root, bridge_clock):
+    clock = bridge_clock
+    fired = []
+
+    def trigger():
+        queued, = (root / "jobs").glob("*.json")
+        fired.append((clock.monotonic(), queued))
+
+    b = Bridge(root, trigger=trigger, claim_timeout=10, poll_interval=2)
+    b.retrigger_after = 4
+    with pytest.raises(BridgeTimeout) as exc:
         b.run("1")
-    assert t.fired >= 3
+    assert exc.value.never_ran
+    assert [tick for tick, _ in fired] == [0, 4, 8]
+    [job_path] = {path for _, path in fired}
+    assert list((root / "jobs").iterdir()) == [job_path.with_suffix(".cancelled")]
 
 
 def test_claimed_job_waits_for_result_beyond_claim_timeout(root, fake_vs):
