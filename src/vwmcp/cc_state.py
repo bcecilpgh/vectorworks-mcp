@@ -144,7 +144,7 @@ def _validate(record, sid):
              record["worksheet_name"] == "MCP ConnectCAD " + sid, "Invalid reserved names")
     baseline = record["baseline"]
     _require(type(baseline) is list and all(valid_uuid(token) for token in baseline) and
-             baseline == sorted(set(baseline)), "Invalid baseline UUIDs")
+             baseline == sorted(baseline), "Invalid baseline UUIDs")
     worksheet, circuit = record["worksheet_uuid"], record["circuit_uuid"]
     _require(all(value is None or valid_uuid(value) for value in (worksheet, circuit)),
              "Invalid worksheet or Circuit UUID")

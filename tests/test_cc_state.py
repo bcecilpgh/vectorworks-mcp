@@ -227,6 +227,84 @@ def test_private_paths(sample, damage):
             state.records(root)
 
 
+@pytest.mark.parametrize("kind", ["directories", "read", "temporary"])
+def test_storage_open_uses_no_follow(sample, monkeypatch, kind):
+    home, record = sample
+    opened = []
+    original = os.open
+
+    def spy(name, flags, *args, **kwargs):
+        cases = {
+            "directories": name in ("connectcad-live", SID),
+            "read": name == "stage.json",
+            "temporary": str(name).startswith(".pending-"),
+        }
+        if cases[kind]:
+            assert flags & os.O_NOFOLLOW, (name, flags)
+            assert kwargs["dir_fd"] is not None
+            opened.append(name)
+        return original(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    with state.locked(home) as root:
+        state.save(root, record)
+        assert state.snapshot(home, SID) == record
+    if kind == "directories":
+        assert set(opened) == {"connectcad-live", SID}
+    else:
+        assert len(opened) == 1
+
+
+def test_hard_link_refused_before_open(sample, monkeypatch):
+    home, record = sample
+    with state.locked(home) as root:
+        state.save(root, record)
+    alias = home / "alias"
+    leaf = root / SID / "stage.json"
+    os.link(leaf, alias)
+    assert leaf.stat().st_nlink == 2
+    opened = []
+    original = os.open
+
+    def spy(name, *args, **kwargs):
+        if name == "stage.json":
+            opened.append(name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy)
+    with pytest.raises(state.StateError):
+        state.snapshot(home, SID)
+    assert not opened
+    alias.unlink()
+    assert state.snapshot(home, SID) == record and opened == ["stage.json"]
+
+
+def test_hard_link_added_on_open_is_refused(sample, monkeypatch):
+    home, record = sample
+    with state.locked(home) as root:
+        state.save(root, record)
+    leaf = root / SID / "stage.json"
+    alias = home / "alias"
+    original = os.open
+    observed_counts = []
+
+    def link_after_open(name, *args, **kwargs):
+        fd = original(name, *args, **kwargs)
+        if name == "stage.json":
+            observed_counts.append(os.fstat(fd).st_nlink)
+            os.link(leaf, alias)
+            observed_counts.append(os.fstat(fd).st_nlink)
+        return fd
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", link_after_open)
+        with pytest.raises(state.StateError, match="Unsafe opened stage file"):
+            state.snapshot(home, SID)
+    assert observed_counts == [1, 2]
+    alias.unlink()
+    assert state.snapshot(home, SID) == record
+
+
 def test_home_and_root_anchors(sample):
     home, record = sample
     alias = home.parent / "alias"
@@ -308,6 +386,19 @@ def test_phase_matrix(sample):
         cleaning = dict(verified, phase="cleaning")
         state.save(root, cleaning)
         refuse(cleaning, phase="checking")
+
+
+def test_worksheet_ownership_is_immutable_into_ready(sample):
+    home, record = sample
+    with state.locked(home) as root:
+        owned = put_preparing(root, record)
+        state.publish_script(root, SID, state.script(home, SID, PACKAGE))
+        ready = dict(owned, phase="ready")
+        with pytest.raises(state.StateError, match="Worksheet ownership changed"):
+            state.save(root, dict(ready, worksheet_uuid=UUIDS[8]))
+        assert state.records(root) == [owned]
+        state.save(root, ready)
+        assert state.records(root) == [ready]
 
 
 @pytest.mark.parametrize("normal_return", [False, True])
@@ -423,6 +514,34 @@ def child(home, operation, inode=0, expected_code=0):
     )
     assert result.returncode == expected_code, (result.stdout, result.stderr)
     return json.loads(result.stdout) if not expected_code else None
+
+
+def test_regular_file_sync_failure_precedes_replace(sample, monkeypatch):
+    home, record = sample
+    with state.locked(home) as root:
+        checking = put_checking(root, home, record)
+        stage = root / SID
+        stored = stage / "stage.json"
+        original = stored.read_bytes()
+        sync = os.fsync
+        synced_temporary = []
+
+        def fail_regular_file(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                temporary, = stage.glob(".pending-*")
+                synced_temporary.append(json.loads(temporary.read_bytes()))
+                assert stored.read_bytes() == original
+                raise OSError("injected file sync failure")
+            sync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_regular_file)
+        verified = dict(checking, phase="verified", circuit_uuid=UUIDS[8])
+        with pytest.raises(OSError, match="injected file sync failure"):
+            state.save(root, verified)
+        assert synced_temporary == [verified]
+        assert stored.read_bytes() == original
+        with pytest.raises(state.StateError, match="Unexpected files"):
+            state.records(root)
 
 
 def test_visible_replace(sample, monkeypatch):
