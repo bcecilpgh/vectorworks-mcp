@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import threading
 from pathlib import Path
 
@@ -137,7 +138,7 @@ def test_ping_reports_versions_and_document():
 def test_ping_warns_on_bridge_version_mismatch(monkeypatch):
     monkeypatch.setattr(app, "EXPECTED_BRIDGE_VERSION", "9.9.9")
     out = server.vw_ping()
-    assert "9.9.9" in out["warning"] and "install" in out["warning"]
+    assert "9.9.9" in out["warning"] and "vw_doctor(fix=True)" in out["warning"]
 
 
 def test_vs_lookup_searches_names_and_docs():
@@ -219,7 +220,7 @@ def _checks(bridge_ok=True):
 
     return [Check("version", True, "Vectorworks 2026"),
             Check("bridge", bridge_ok, "0.1.0 at /x" if bridge_ok else "not installed at /x",
-                  "" if bridge_ok else "Run the installer again, or: vwmcp install-plugin"),
+                  "" if bridge_ok else "Use the matching Doctor after draining jobs."),
             Check("vectorworks", None, "not running")]
 
 
@@ -234,10 +235,10 @@ def test_doctor_reports_checks_without_fixing(monkeypatch):
 
     monkeypatch.setattr(doctor, "run_checks", fake_run)
     out = server.vw_doctor()
-    assert seen["fix"] is False
+    assert seen == {"root": app.get_bridge().root}
     assert out["ok"] is False
     assert out["checks"][1] == {"name": "bridge", "ok": False, "detail": "not installed at /x",
-                                "fix": "Run the installer again, or: vwmcp install-plugin"}
+                                "fix": "Use the matching Doctor after draining jobs."}
     assert out["checks"][2]["ok"] is None
     assert "installed" not in out
     assert "fix=True" in out["next_step"]
@@ -246,24 +247,21 @@ def test_doctor_reports_checks_without_fixing(monkeypatch):
 def test_doctor_fix_installs_missing_bridge(monkeypatch, tmp_path):
     from vwmcp import doctor, install
 
+    root = tmp_path / "bridge"
     calls = []
-    monkeypatch.setattr(doctor, "run_checks", lambda **kw: (calls.append(("run", kw["fix"])) or _checks(bridge_ok=False)) if not calls else _checks(True))
-    monkeypatch.setattr(install, "plugin_dir", lambda version: tmp_path / "Plug-ins" / "vwmcp")
-    monkeypatch.setattr(install, "install_plugin", lambda target, home=None: calls.append(("install", target, home)) or "Installed")
+    monkeypatch.setattr(app, "get_bridge", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(doctor, "fix_and_check", lambda selected: (calls.append(selected) or _checks(True), "Installed"))
     out = server.vw_doctor(fix=True)
-    assert calls[0] == ("run", True)
-    assert calls[1][0] == "install" and calls[1][1] == tmp_path / "Plug-ins" / "vwmcp"
-    assert calls[1][2] == app.get_bridge().root
+    assert calls == [root]
     assert out["installed"] == "Installed"
-    assert out["ok"] is True  # re-checked after the install
+    assert out["ok"] is True
     assert install.MENU_STEP in out["next_step"]
 
 
 def test_doctor_fix_does_not_install_when_bridge_is_fine(monkeypatch):
     from vwmcp import doctor, install
 
-    monkeypatch.setattr(doctor, "run_checks", lambda **kw: _checks(True))
-    monkeypatch.setattr(install, "install_plugin", lambda *a, **k: pytest.fail("must not install"))
+    monkeypatch.setattr(doctor, "fix_and_check", lambda root: (_checks(True), None))
     out = server.vw_doctor(fix=True)
     assert out["ok"] is True and "installed" not in out
 

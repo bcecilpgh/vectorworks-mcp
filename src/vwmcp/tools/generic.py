@@ -73,9 +73,12 @@ def vw_ping() -> dict:
     }
     warnings = []
     if out["bridge_version"] != app.EXPECTED_BRIDGE_VERSION:
+        from vwmcp import install
+
         warnings.append(
             f"Installed bridge is {out['bridge_version']}, server expects "
-            f"{app.EXPECTED_BRIDGE_VERSION}. Run `vwmcp install-plugin` and retry."
+            f"{app.EXPECTED_BRIDGE_VERSION}. "
+            + install.repair_action(app.get_bridge().root, config.VW_VERSION)
         )
     major = int(out["vectorworks_version"].split(".")[0])
     if major not in app.TESTED_VW_MAJORS:
@@ -96,10 +99,8 @@ def vw_ping() -> dict:
 @mcp.tool(annotations=WRITE)
 def vw_doctor(
     fix: Annotated[bool, Field(description=(
-        "False (default): only report. True: also remove stale job and result files and, when "
-        "the bridge is missing or outdated, install it into the user's Vectorworks Plug-ins "
-        "folder (the only file written outside this server's own folder); Vectorworks must "
-        "then be restarted once."))] = False,
+        "False (default): report only. True: repair the idle job home and install a "
+        "matching bridge if needed. Restart Vectorworks after installation."))] = False,
 ) -> dict:
     """Check this Vectorworks MCP setup on this Mac without touching Vectorworks.
 
@@ -114,23 +115,17 @@ def vw_doctor(
     from vwmcp import doctor, install
 
     root = app.get_bridge().root
-    checks = doctor.run_checks(root=root, fix=fix)
+    checks, installed = doctor.fix_and_check(root) if fix else (doctor.run_checks(root=root), None)
     out: dict[str, Any] = {}
-    bridge = next((c for c in checks if c.name == "bridge"), None)
-    if fix and bridge is not None and bridge.ok is False:
-        target = install.plugin_dir(config.VW_VERSION)
-        out["installed"] = install.install_plugin(target, home=root)
-        checks = doctor.run_checks(root=root, fix=False)
+    if installed is not None:
+        out["installed"] = installed
     out["ok"] = all(c.ok is not False for c in checks)
     out["checks"] = [{"name": c.name, "ok": c.ok, "detail": c.detail, "fix": c.fix} for c in checks]
     if "installed" in out:
         out["next_step"] = (f"Bridge installed. {install.MENU_STEP} Quit and reopen Vectorworks so it "
                             "loads the command, then call vw_ping.")
     elif not out["ok"]:
-        out["next_step"] = ("Apply the fix lines above; vw_doctor(fix=True) installs a missing or "
-                            "outdated bridge and removes stale files. Not checked here: whether "
-                            "'MCP Run Job' is in a menu and the macOS Automation permission "
-                            "(vw_ping tests those).")
+        out["next_step"] = install.repair_action(root, config.VW_VERSION)
     else:
         out["next_step"] = "Setup looks fine. If vw_ping still fails, check vw_screenshot for a dialog in front."
     return out

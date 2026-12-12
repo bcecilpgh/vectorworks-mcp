@@ -92,21 +92,29 @@ def vw(fn: str, **kwargs):
         raise ToolError(str(e)) from e
 
 
-def bundled_bridge_source() -> str:
+def bundled_bridge_bytes() -> bytes:
     """The in-app bridge shipped with this server (wheel or source checkout)."""
     packaged = resources.files("vwmcp").joinpath("_plugin", "vwmcp_bridge.py")
     if packaged.is_file():
-        return packaged.read_text(encoding="utf-8")
+        return packaged.read_bytes()
     repo = Path(__file__).resolve().parents[2] / "vw-plugin" / "vwmcp" / "vwmcp_bridge.py"
-    return repo.read_text(encoding="utf-8")
+    return repo.read_bytes()
+
+
+def bundled_bridge_source() -> str:
+    return bundled_bridge_bytes().decode("utf-8")
 
 
 BRIDGE_TABLES = ("vs_types.json", "vs_safety.json")  # installed beside the bridge
 
 
+def bundled_data_bytes(name: str) -> bytes:
+    return resources.files("vwmcp").joinpath("data", name).read_bytes()
+
+
 def bundled_data(name: str) -> str:
     """A data file shipped in the package (src/vwmcp/data/<name>)."""
-    return resources.files("vwmcp").joinpath("data", name).read_text(encoding="utf-8")
+    return bundled_data_bytes(name).decode("utf-8")
 
 
 DOCUMENT_HINT = ("document: name of the document this call is meant for (as vw_document_info / "

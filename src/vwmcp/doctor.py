@@ -11,13 +11,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from vwmcp import app, config, install
+from vwmcp import app, cc_state, config, install, queue_guard
 from vwmcp.client import DEFAULT_ROOT, is_protected_job_artifact
 
 STALE_RESULT_AGE = 60 * 60  # results nobody collected (server timed out / died)
@@ -36,24 +37,28 @@ class Check:
         return {True: "ok  ", False: "FAIL", None: "skip"}[self.ok]
 
 
-def claude_desktop_config(home: Path, platform: str = sys.platform) -> Path:
+def claude_desktop_config(home: Path, platform: str = sys.platform, environ=os.environ) -> Path:
     if platform == "win32":
-        return Path(os.environ.get("APPDATA", home / "AppData/Roaming")) / "Claude/claude_desktop_config.json"
+        return Path(environ.get("APPDATA", home / "AppData/Roaming")) / "Claude/claude_desktop_config.json"
     return home / "Library/Application Support/Claude/claude_desktop_config.json"
 
 
-def _configured_versions(home: Path, platform: str) -> set[str]:
+def _configured_versions(home: Path, platform: str, environ) -> set[str]:
     """VWMCP_VW_VERSION values set on server entries in the Claude configs."""
     out = set()
-    for path in (claude_desktop_config(home, platform), home / ".claude.json"):
+    for path in (claude_desktop_config(home, platform, environ), home / ".claude.json"):
         try:
-            servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
+            config_data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        servers = config_data.get("mcpServers") if isinstance(config_data, dict) else None
+        if not isinstance(servers, dict):
+            continue
         for entry in servers.values():
-            v = ((entry or {}).get("env") or {}).get("VWMCP_VW_VERSION")
-            if v:
-                out.add(v)
+            env = entry.get("env") if isinstance(entry, dict) else None
+            version = env.get("VWMCP_VW_VERSION") if isinstance(env, dict) else None
+            if isinstance(version, str) and version:
+                out.add(version)
     return out
 
 
@@ -69,51 +74,79 @@ def check_version_choice(
             "version", False,
             f"Vectorworks {', '.join(found)} are installed and nothing says which one this server is for "
             f"(assuming {vw_version})",
-            "set VWMCP_VW_VERSION in the server's env (the installer does: VW_VERSION=2027 bash install-macos.sh)",
+            "Set VWMCP_VW_VERSION in the matching server configuration.",
         )
     if vw_version not in found and found:
         return Check("version", None, f"Vectorworks {vw_version} is not in /Applications (installed: {', '.join(found)})")
     return Check("version", True, f"Vectorworks {vw_version}" + (" (only version installed)" if len(found) == 1 else ""))
 
 
-def check_bridge(home: Path, vw_version: str, platform: str, root: Path | None = None) -> Check:
+def _target(home: Path, vw_version: str, platform: str, environ) -> Path:
+    appdata = Path(environ.get("APPDATA", home / "AppData/Roaming"))
+    return install.plugin_dir(vw_version, platform=platform, home=home, appdata=appdata)
+
+
+def check_bridge(
+    home: Path, vw_version: str, platform: str, root: Path | None = None,
+    *, environ=os.environ, target: Path | None = None,
+) -> Check:
+    default = home / ".vwmcp"
+    expected_home = default if root is None else root
+    fix = install.repair_action(expected_home, vw_version)
     try:
-        appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
-        folder = install.plugin_dir(vw_version, platform=platform, home=home, appdata=appdata)
+        folder = target if target is not None else _target(home, vw_version, platform, environ)
     except SystemExit as e:
         return Check("bridge", None, str(e))
-    bridge = folder / "vwmcp_bridge.py"
-    fix = "Run the installer again, or: vwmcp install-plugin"
-    if not bridge.exists():
-        return Check("bridge", False, f"not installed at {folder}", fix)
-    m = re.search(r'^BRIDGE_VERSION\s*=\s*"([^"]+)"', bridge.read_text(encoding="utf-8"), re.M)
-    found = m.group(1) if m else "unknown"
-    if found != app.EXPECTED_BRIDGE_VERSION:
-        return Check("bridge", False, f"{found} installed, server expects {app.EXPECTED_BRIDGE_VERSION}", fix)
-    for name in app.BRIDGE_TABLES:
-        table = folder / name
-        if not table.exists():
-            return Check("bridge", False, f"{found} at {folder}, but {name} (vs.* check table) is missing", fix)
-        if table.read_text(encoding="utf-8") != app.bundled_data(name):
-            return Check("bridge", False, f"{found} at {folder}, but {name} is outdated", fix)
-    home_file = folder / install.HOME_FILE
-    serves = Path(home_file.read_text(encoding="utf-8").strip()).expanduser() if home_file.exists() else None
-    if root is not None:
-        expected = Path(root).expanduser()
-        bridge_root = serves if serves is not None else home / ".vwmcp"
-        if bridge_root != expected:
-            return Check(
-                "bridge", False,
-                f"{found} at {folder} runs jobs from {bridge_root}, but this server uses {expected}",
-                f"vwmcp install-plugin --vw-version {vw_version} --home {expected}",
-            )
-    menu = folder.parent / install.MENU_COMMAND_FILE
-    if not menu.exists():
-        return Check(
-            "bridge", False, f"{found} at {folder}, but no '{install.MENU_COMMAND_FILE}' in {folder.parent}",
-            f"vwmcp install-plugin --vw-version {vw_version}" + (f" --home {serves}" if serves else ""),
-        )
-    return Check("bridge", True, f"{found} at {folder}" + (f", jobs from {serves}" if serves else ""))
+    try:
+        if platform == "darwin":
+            folder = install._mac_target(folder)
+            present, _, bridge_root = queue_guard.setting(folder / install.HOME_FILE, default)
+            expected, _ = install.home_bytes(expected_home)
+            queue_guard.require_current(bridge_root)
+            queue_guard.require_current(expected)
+            reader = cc_state.runtime_file
+        else:
+            setting = folder / install.HOME_FILE
+            present = setting.exists()
+            bridge_root = Path(setting.read_text(encoding="utf-8").strip()).expanduser() if present else default
+            expected = Path(expected_home).expanduser()
+            reader = Path.read_bytes
+
+        try:
+            source = reader(folder / install.BRIDGE_FILE)
+        except FileNotFoundError:
+            return Check("bridge", False, f"not installed at {folder}", fix)
+        version = re.search(rb'^BRIDGE_VERSION\s*=\s*"([^"]+)"', source, re.M)
+        found = version[1].decode("utf-8", errors="replace") if version else "unknown"
+        if found != app.EXPECTED_BRIDGE_VERSION:
+            return Check("bridge", False, f"{found} installed, server expects {app.EXPECTED_BRIDGE_VERSION}", fix)
+
+        if platform == "darwin":
+            for name, required in install.packaged_files(platform).items():
+                try:
+                    actual = source if name == install.BRIDGE_FILE else reader(folder / name)
+                except FileNotFoundError:
+                    return Check("bridge", False, f"{found} at {folder}, but {name} is missing", fix)
+                if actual != required:
+                    return Check("bridge", False, f"{found} at {folder}, but {name} is outdated or has changed", fix)
+        else:
+            for name in app.BRIDGE_TABLES:
+                try:
+                    actual = (folder / name).read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    return Check("bridge", False, f"{found} at {folder}, but {name} (vs.* check table) is missing", fix)
+                if actual != app.bundled_data(name):
+                    return Check("bridge", False, f"{found} at {folder}, but {name} is outdated", fix)
+
+        if root is not None and bridge_root != expected:
+            return Check("bridge", False, f"{found} at {folder} runs jobs from {bridge_root}, but this server uses {expected}", fix)
+        menu = folder.parent / install.MENU_COMMAND_FILE
+        menu_present = install._regular_entry(menu) is not None if platform == "darwin" else menu.exists()
+        if not menu_present:
+            return Check("bridge", False, f"{found} at {folder}, but no '{install.MENU_COMMAND_FILE}' in {folder.parent}", fix)
+        return Check("bridge", True, f"{found} at {folder}" + (f", jobs from {bridge_root}" if present else ""))
+    except (OSError, RuntimeError, UnicodeError) as exc:
+        return Check("bridge", False, str(exc), fix)
 
 
 def find_server(servers: dict, vw_version: str) -> tuple[str, dict] | None:
@@ -136,23 +169,32 @@ def _server_entry(path: Path, vw_version: str) -> tuple[bool | None, str]:
         return None, f"no config at {path}"
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         return False, f"cannot read {path}: {e}"
-    found = find_server(cfg.get("mcpServers") or {}, vw_version)
+    servers = cfg.get("mcpServers", {}) if isinstance(cfg, dict) else None
+    if not isinstance(servers, dict) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("env") or {}, dict)
+        for entry in servers.values()
+    ):
+        return False, f"invalid MCP server configuration at {path}"
+    found = find_server(servers, vw_version)
     if not found:
         return False, f"no server for Vectorworks {vw_version} in {path}"
     name, entry = found
     command = entry.get("command", "")
+    args = entry.get("args", [])
+    if not isinstance(command, str) or not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        return False, f"'{name}': invalid command or arguments in {path}"
     if command and not Path(command).is_absolute():
         return True, f"'{name}': command {command!r} (not an absolute path; Claude Desktop needs one)"
     if command and not Path(command).exists():
         return False, f"'{name}': command {command!r} does not exist"
-    return True, f"'{name}': {command} {' '.join(entry.get('args', []))}".strip()
+    return True, f"'{name}': {command} {' '.join(args)}".strip()
 
 
-def check_claude_desktop(home: Path, platform: str, vw_version: str = config.VW_VERSION) -> Check:
-    ok, detail = _server_entry(claude_desktop_config(home, platform), vw_version)
-    return Check("claude_desktop", ok, detail, "" if ok else "Re-run the installer or see docs/claude-config.md")
+def check_claude_desktop(home: Path, platform: str, vw_version: str = config.VW_VERSION, environ=os.environ) -> Check:
+    ok, detail = _server_entry(claude_desktop_config(home, platform, environ), vw_version)
+    return Check("claude_desktop", ok, detail, "" if ok else "See docs/claude-config.md for matched fork setup.")
 
 
 def check_claude_code(home: Path, vw_version: str = config.VW_VERSION) -> Check:
@@ -161,9 +203,7 @@ def check_claude_code(home: Path, vw_version: str = config.VW_VERSION) -> Check:
         detail = "Claude Code not set up (no ~/.claude.json)"
     name = "vectorworks" if vw_version == "2026" else f"vectorworks-{vw_version}"
     return Check("claude_code", ok, detail, "" if ok else
-                 f"VW_VERSION={vw_version} bash scripts/install-macos.sh, or: claude mcp add --scope user "
-                 f"{name} -e VWMCP_VW_VERSION={vw_version} -- uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp")
-
+                 f"Configure {name} with the matched fork wheel and job home. See docs/claude-config.md.")
 
 def check_vectorworks(uptime: float | None, app_name: str, platform: str) -> Check:
     if platform != "darwin":
@@ -175,46 +215,82 @@ def check_vectorworks(uptime: float | None, app_name: str, platform: str) -> Che
     return Check("vectorworks", True, f"{app_name} running for {uptime / 60:.0f} min")
 
 
-def _older_than(folder: Path, pattern: str, age: float, now: float) -> list[Path]:
-    if not folder.exists():
+def _older_than(folder: Path, pattern: str, age: float, now: float, *, mac: bool) -> list[Path]:
+    try:
+        if mac:
+            if not stat.S_ISDIR(folder.lstat().st_mode):
+                raise install.RepairError(f"Expected a real runtime directory at {folder}")
+            paths = [path for path in folder.iterdir() if path.match(pattern)]
+        else:
+            paths = folder.glob(pattern)
+    except FileNotFoundError:
         return []
     stale = []
-    for path in folder.glob(pattern):
+    for path in paths:
         try:
-            if now - path.stat().st_mtime > age and not is_protected_job_artifact(path):
+            info = path.lstat() if mac else path.stat()
+            if mac and not stat.S_ISREG(info.st_mode):
+                continue
+            if now - info.st_mtime > age and not is_protected_job_artifact(path):
                 stale.append(path)
         except FileNotFoundError:
             continue
     return stale
 
 
-def check_runtime(root: Path, now: float, fix: bool) -> Check:
+def _runtime(root: Path, now: float, fix: bool, *, mac: bool) -> Check:
     if not root.exists():
         return Check("runtime", True, f"{root} not created yet (first request creates it)")
-    stale_results = _older_than(root / "results", "*.json", STALE_RESULT_AGE, now)
-    stale_jobs = _older_than(root / "jobs", "*.json", STALE_JOB_AGE, now)
-    stale_jobs += _older_than(root / "jobs", "*.tmp", STALE_JOB_AGE, now)
-    # .cancelled: jobs the server gave up on before Vectorworks took them (never ran)
-    cancelled = _older_than(root / "jobs", "*.cancelled", STALE_JOB_AGE, now)
-    # lib/<sha>.py: helper libraries sent by reference; old ones belong to older servers
-    libs = _older_than(root / "lib", "*.py", 7 * 86400, now)
+    stale_results = _older_than(root / "results", "*.json", STALE_RESULT_AGE, now, mac=mac)
+    stale_jobs = _older_than(root / "jobs", "*.json", STALE_JOB_AGE, now, mac=mac)
+    stale_jobs += _older_than(root / "jobs", "*.tmp", STALE_JOB_AGE, now, mac=mac)
+    cancelled = _older_than(root / "jobs", "*.cancelled", STALE_JOB_AGE, now, mac=mac)
+    libs = _older_than(root / "lib", "*.py", 7 * 86400, now, mac=mac)
     counts = (f"{len(stale_results)} stale results, {len(stale_jobs)} stale jobs, "
               f"{len(cancelled)} cancelled jobs, {len(libs)} stale libraries")
-    if not stale_results and not stale_jobs and not cancelled and not libs:
+    stale = stale_results + stale_jobs + cancelled + libs
+    if not stale:
         return Check("runtime", True, f"{root} clean")
     if fix:
-        for p in stale_results + stale_jobs + cancelled + libs:
-            if not is_protected_job_artifact(p):
-                p.unlink(missing_ok=True)
+        for path in stale:
+            if not is_protected_job_artifact(path):
+                path.unlink(missing_ok=True)
         return Check("runtime", True, f"removed {counts}")
-    return Check("runtime", True, f"{counts} in {root} (harmless)", "vwmcp doctor --fix removes them")
+    return Check("runtime", True, f"{counts} in {root}", "Run Doctor repair after draining outstanding work.")
+
+
+def check_runtime(root: Path, now: float, fix: bool, platform: str = sys.platform) -> Check:
+    if platform == "darwin":
+        try:
+            root, _ = install.home_bytes(root)
+            queue_guard.require_current(root)
+        except (install.RepairError, queue_guard.QueueError) as exc:
+            return Check("runtime", False, str(exc))
+        if fix:
+            return Check("runtime", False, "Mac runtime repair requires the matching Doctor context.")
+    try:
+        return _runtime(root, now, fix, mac=platform == "darwin")
+    except (OSError, install.RepairError) as exc:
+        return Check("runtime", False, str(exc))
+
+
+def _prune(operation: install.Repair, now: float) -> Check:
+    result = _runtime(operation.selected, now, True, mac=operation.platform == "darwin")
+    if operation.empty_stages:
+        for sid in operation.empty_stages:
+            cc_state.remove_empty(operation.stage_root, sid)
+        result.detail += f"; removed {len(operation.empty_stages)} empty ConnectCAD directories"
+    return result
 
 
 def check_log(root: Path, now: float) -> Check:
     log = root / "vwmcp.log"
     if not log.exists():
         return Check("log", True, "no errors logged")
-    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return Check("log", False, str(exc))
     recent = [ln for ln in lines[-200:] if _log_age(ln, now) < 24 * 3600]
     if not recent:
         return Check("log", True, "no errors in the last 24 h")
@@ -227,6 +303,62 @@ def _log_age(line: str, now: float) -> float:
     except ValueError:
         return float("inf")
     return now - stamp
+
+
+def _diagnose(
+    home, root, vw_version, platform, app_name, uptime, now, apps, environ,
+    *, target=None, runtime=None,
+) -> list[Check]:
+    if app_name is None:
+        app_name = environ.get("VWMCP_APP", f"Vectorworks {vw_version}")
+    if uptime is None:
+        if platform == "darwin":
+            from vwmcp.trigger import mac_app_uptime
+            uptime = lambda: mac_app_uptime(app_name)  # noqa: E731
+        else:
+            uptime = lambda: None  # noqa: E731
+    if runtime is None:
+        runtime = check_runtime(root, now, False, platform)
+    log = check_log(root, now) if runtime.ok else Check("log", None, "Runtime home could not be checked")
+    return [
+        check_version_choice(vw_version, environ, apps, _configured_versions(home, platform, environ)),
+        check_bridge(home, vw_version, platform, root, environ=environ, target=target),
+        check_claude_desktop(home, platform, vw_version, environ),
+        check_claude_code(home, vw_version),
+        check_vectorworks(uptime(), app_name, platform),
+        runtime,
+        log,
+    ]
+
+
+def _repair_checks(home, root, vw_version, platform, app_name, uptime, now, apps, environ,
+                   *, install_bridge: bool):
+    args = (home, root, vw_version, platform, app_name, uptime, now, apps, environ)
+    try:
+        target = _target(home, vw_version, platform, environ)
+    except SystemExit:
+        return _diagnose(*args, runtime=check_runtime(root, now, True, platform)), None
+
+    default = home / ".vwmcp"
+    try:
+        with install.repair(target, root, default, platform) as operation:
+            if not install_bridge:
+                return _diagnose(*args, target=operation.target, runtime=_prune(operation, now)), None
+            checks = _diagnose(*args, target=operation.target)
+            _prune(operation, now)
+            installed = None
+            if any(c.name == "bridge" and c.ok is False for c in checks):
+                installed = install._install_locked(operation)
+            verified = _diagnose(*args, target=operation.target)
+            if installed is not None:
+                bridge = next(c for c in verified if c.name == "bridge")
+                if bridge.ok is not True:
+                    raise install.RepairError(f"Possible partial install: {bridge.detail}. Repair and restart before use.")
+            return verified, installed
+    except install.RepairError as exc:
+        checks = _diagnose(*args, target=target)
+        checks.append(Check("repair", False, str(exc), install.repair_action(root, vw_version)))
+        return checks, None
 
 
 def run_checks(
@@ -242,27 +374,26 @@ def run_checks(
     environ=os.environ,
 ) -> list[Check]:
     home = home or Path.home()
+    root = Path(root)
     now = time.time() if now is None else now
-    if app_name is None:
-        from vwmcp.trigger import DEFAULT_APP
+    args = (home, root, vw_version, platform, app_name, uptime, now, apps, environ)
+    return _repair_checks(*args, install_bridge=False)[0] if fix else _diagnose(*args)
 
-        app_name = DEFAULT_APP
-    if uptime is None:
-        if platform == "darwin":
-            from vwmcp.trigger import mac_app_uptime
 
-            uptime = lambda: mac_app_uptime(app_name)  # noqa: E731
-        else:
-            uptime = lambda: None  # noqa: E731
-    return [
-        check_version_choice(vw_version, environ, apps, _configured_versions(home, platform)),
-        check_bridge(home, vw_version, platform, root),
-        check_claude_desktop(home, platform, vw_version),
-        check_claude_code(home, vw_version),
-        check_vectorworks(uptime(), app_name, platform),
-        check_runtime(Path(root), now, fix),
-        check_log(Path(root), now),
-    ]
+def fix_and_check(
+    root: Path,
+    *,
+    home: Path | None = None,
+    vw_version: str = config.VW_VERSION,
+    platform: str = sys.platform,
+    app_name: str | None = None,
+    uptime: Callable[[], float | None] | None = None,
+    now: float | None = None,
+    apps: Path = Path("/Applications"),
+    environ=os.environ,
+) -> tuple[list[Check], str | None]:
+    return _repair_checks(home or Path.home(), Path(root), vw_version, platform, app_name,
+                          uptime, time.time() if now is None else now, apps, environ, install_bridge=True)
 
 
 def format_report(checks: list[Check]) -> str:
