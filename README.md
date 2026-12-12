@@ -49,22 +49,24 @@ and/or [Claude Code](https://claude.com/claude-code).
 
 Get the qualified wheel, its independently recorded SHA-256 digest, and the
 installer script from the same build. Finish the offline cutover first if
-the bridge home has legacy staging data. Quit Claude Desktop and Claude Code,
-then run
-from the matching source checkout in Terminal:
+the bridge home has legacy staging data. Quit Claude Desktop and Claude
+Code and keep them stopped through setup. Run this from the matching
+source checkout in Terminal:
 
 ```bash
-VWMCP_SOURCE="/absolute/path/to/vwmcp-<version>-py3-none-any.whl"
+VWMCP_SOURCE="/absolute/path/to/<wheel-sha256>/vwmcp-<version>-py3-none-any.whl"
 VWMCP_WHEEL_SHA256="<qualified SHA-256>"
 VWMCP_SOURCE="$VWMCP_SOURCE" VWMCP_WHEEL_SHA256="$VWMCP_WHEEL_SHA256" \
   VW_VERSION=2026 bash scripts/install-macos.sh
 ```
 
-Keep the original wheel at that path. Setup checks its bytes against the
-supplied digest and registers that wheel with each Claude client. It
-installs the matching bridge and **MCP Run Job** in the Vectorworks user
-Plug-ins folder. Existing client configuration is backed up before it
-is changed. The stdio server and installed bridge must use the same home.
+Give each qualified digest its own absolute path, even when wheel filenames
+and versions match. Keep each registered wheel at that path. Setup checks its
+bytes, registers the exact wheel in both clients, and installs the matching
+bridge and **MCP Run Job** in the Vectorworks user Plug-ins folder. Keep
+the stdio server and installed bridge on the same home. If setup fails,
+keep the clients stopped and restore the known matching configuration and
+bridge from the backups and retained build before restarting.
 [ConnectCAD upgrade and rollback](docs/claude-config.md#connectcad-bridge-home)
 
 ### 2. Put "MCP Run Job" in a menu (once, 1 minute)
@@ -115,14 +117,16 @@ VWMCP_VW_VERSION=2026 VWMCP_HOME="$HOME/.vwmcp" uvx --from "$VWMCP_SOURCE" vwmcp
 
 ### Alternative: Claude Desktop extension (one file)
 
-Download `vectorworks-mcp-<version>.mcpb` from the
-[releases](https://github.com/giorgiomoroder/vectorworks-mcp/releases) (or
-build it with `uv run python scripts/build-mcpb.py`). Choose the matching
-bundle when upgrading. Double-click it to install the server via `uv` and
-choose the Vectorworks version. The bundle uses `${HOME}/.vwmcp`. Complete
-any ConnectCAD cutover for that home, then run `vw_doctor(fix=True)` from
-the matching server while idle. Add **MCP Run Job** to a menu and restart
-Vectorworks. Claude Code uses the wheel setup above.
+Use the qualified fork bundle `vectorworks-mcp-<version>.mcpb` for the
+build you intend to install. If you build from source, use
+`uv run python scripts/build-mcpb.py` from the matching checkout and
+qualify the output before use. Keep bundles for different digests in
+separate directories. The extension uses `${HOME}/.vwmcp`. Complete any
+ConnectCAD cutover for that home before installing the bundle. Open the
+bundle in Claude Desktop, select the Vectorworks version, and then run
+`vw_doctor(fix=True)` from that server with the bridge idle. Add
+**MCP Run Job** to a menu and restart Vectorworks. Claude Code uses the
+wheel setup above.
 
 ## Tools
 

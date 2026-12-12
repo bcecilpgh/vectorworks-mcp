@@ -83,3 +83,10 @@ def test_macos_setup_uses_a_matched_wheel(path):
     text = (ROOT / path).read_text(encoding="utf-8")
     assert "VWMCP_SOURCE" in text and "VWMCP_WHEEL_SHA256" in text
     assert "install-macos.sh | bash" not in text
+
+
+def test_macos_extension_uses_a_qualified_fork_bundle():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    extension = text.split("### Alternative: Claude Desktop extension", 1)[1].split("\n## ", 1)[0]
+    assert "/releases" not in extension
+    assert "qualified fork" in extension and "${HOME}/.vwmcp" in extension
