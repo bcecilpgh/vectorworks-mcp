@@ -16,6 +16,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync
       - run: uv run pytest -q
-      - run: uv run vwmcp lint src/vwmcp/vwlib.py vw-plugin/vwmcp/vwmcp_bridge.py
+      - run: >-
+          uv run vwmcp lint src/vwmcp/vwlib.py vw-plugin/vwmcp/vwmcp_bridge.py
+          src/vwmcp/queue_guard.py src/vwmcp/cc_state.py
+          src/vwmcp/cc_drawing.py src/vwmcp/cc_runtime.py
       - run: uv build
       - run: uv run python scripts/build-mcpb.py

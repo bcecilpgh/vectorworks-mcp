@@ -100,14 +100,17 @@ def vw_ping() -> dict:
 def vw_doctor(
     fix: Annotated[bool, Field(description=(
         "False (default): report only. True: repair the idle job home and install a "
-        "matching bridge if needed. Restart Vectorworks after installation."))] = False,
+        "matching bridge if needed. Settle jobs and stages and close the picker first. "
+        "Restart Vectorworks after installation."))] = False,
 ) -> dict:
     """Check this Vectorworks MCP setup on this Mac without touching Vectorworks.
 
     Checks: bridge installed in the right Plug-ins folder and up to date (with
-    its check tables), the 'MCP Run Job' command file present, Claude Desktop /
-    Claude Code configured for this Vectorworks version, Vectorworks running,
-    stale job files, recent log errors. Returns {ok, checks: [{name, ok
+    the runtime helpers and check tables), the 'MCP Run Job' command file, Claude
+    settings, process, stale job files and logs. On macOS fix can also retire
+    verified empty stage folders at idle. Use the matching bridge home and
+    follow the offline cutover instructions before upgrading an old home.
+    Returns {ok, checks: [{name, ok
     (true / false / null = could not check here), detail, fix}], next_step,
     installed?}. Use it first when vw_ping fails; vw_ping is the live test
     that this one deliberately does not do. Not checked here: whether 'MCP Run
@@ -772,7 +775,9 @@ def vw_revert_last(
     objects); such an entry blocks stepping further back. Use this instead of
     Cmd-Z, which merges consecutive scripted edits. To remove an owned
     ConnectCAD worksheet, call vw_connectcad_circuit_stage with
-    action="cleanup". The owned worksheet is removed separately from the journal.
+    action="cleanup" and its stage ID once eligible. Use Vectorworks to edit
+    or remove the Circuit by its verified UUID. This tool can reach earlier
+    journaled edits.
     Returns {reverted_tool,
     ...what was restored or deleted, note?}."""
     app.require_document(document)

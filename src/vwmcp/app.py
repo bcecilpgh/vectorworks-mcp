@@ -44,13 +44,15 @@ via the "MCP Run Job" menu command.
 - Vectorworks merges back-to-back MCP edits into one Cmd-Z step, so to undo
   one journaled edit use vw_revert_last. For a ConnectCAD worksheet use
   vw_connectcad_circuit_stage with action="cleanup". Cleanup removes the
-  owned worksheet and leaves the circuit in the drawing.
+  owned worksheet by stage ID. Use Vectorworks to edit a verified Circuit.
 - Check a ConnectCAD result's status before proceeding. When ready, open
-  picker_script through Tools > Plug-ins > Run Script. Confirm the exact
-  worksheet name and cancel on mismatch. Keep control of Vectorworks and
-  leave bridge jobs idle through picker dismissal. Then verify the drawing
-  by stage_id, even after a reported Cancel. Preserve any verified Circuit
-  and tell the user if it was found after they reported Cancel.
+  the exact returned picker_script through Tools > Plug-ins > Run Script.
+  Confirm the exact worksheet name and cancel on mismatch. Keep control
+  of Vectorworks and leave bridge jobs idle through picker dismissal. Then
+  verify the drawing by stage_id, even after a reported Cancel. Preserve any
+  verified Circuit and tell the user if it was found after they reported Cancel.
+  A status UUID is historical. Wait for a busy stage, and inspect drift or uncertain
+  results before any new write. Cleanup preserves all Circuits.
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-
   compatible. Use vw_vs_lookup to find vs.* functions and signatures.

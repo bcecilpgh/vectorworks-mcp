@@ -106,3 +106,32 @@ def test_first_sentence_does_not_stop_at_abbreviations():
         == 'Create a class (use "-" for hierarchy, e.g. "Lighting-Truss").'
     assert first("Move objects, i.e. shift them by an offset. Revertible.") == "Move objects, i.e. shift them by an offset."
     assert first("Values are mm strings such as 1.5 m or 48 in. Second sentence.") == "Values are mm strings such as 1.5 m or 48 in."
+
+
+def test_manifest_describes_the_current_picker_workflow():
+    manifest = build_mcpb.manifest()
+    config = manifest["server"]["mcp_config"]
+    assert config["env"]["VWMCP_HOME"] == "${HOME}/.vwmcp"
+    recipe = manifest["long_description"]
+    assert "Run Script" in recipe and "separate receipts" not in recipe
+    assert "worksheet" in recipe and "verify" in recipe and "restart Vectorworks" in recipe
+
+
+def test_package_parity(tmp_path):
+    out = build_mcpb.build(tmp_path)
+    expected_sources = {
+        path.relative_to(ROOT).as_posix(): path.read_bytes()
+        for folder in ("src/vwmcp", "vw-plugin/vwmcp", "skills")
+        for path in (ROOT / folder).rglob("*")
+        if path.is_file() and path.suffix != ".pyc"
+        and path.name != ".DS_Store" and "__pycache__" not in path.parts
+    }
+    expected_sources.update({name: (ROOT / name).read_bytes()
+                             for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE", "mcpb_main.py")})
+    removed_members = {"src/vwmcp/" + module + ".py" for module in
+                       ("connectcad_stage", "connectcad_native", "connectcad_native_job")}
+    with zipfile.ZipFile(out) as archive:
+        members = archive.namelist()
+        assert len(members) == len(set(members))
+        packaged_sources = {name: archive.read(name) for name in members if name != "manifest.json"}
+    assert packaged_sources == expected_sources and removed_members.isdisjoint(members)

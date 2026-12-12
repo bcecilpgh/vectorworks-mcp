@@ -46,16 +46,33 @@ def test_skill_uses_the_real_mvr_check_names():
     assert mentioned & set(mvr.NEEDS) <= set(mvr.NEEDS)
 
 
-def test_connectcad_skill_explains_signal_receipts_and_drain_policy():
+def test_connectcad_skill_explains_signal_and_drain_policy():
     text = (SKILLS / "vectorworks-connectcad" / "SKILL.md").read_text(encoding="utf-8")
+    text = " ".join(text.split())
     for signal in ("HDMI", "LINE"):
         assert f'signal="{signal}"' in text, signal
-    for required in ("Both live", "exactly match",
-                     "never changes sockets",
-                     "missing key on a legacy stage", "null, empty or unsupported",
-                     "version `1` and state `invoking`", "authorization includes `signal`",
-                     "cancel on a missing or different value", "original receipt checks",
-                     "upgrading or rolling back", "same bridge home", "older",
-                     "settle all issued bridge jobs", "`cleaned` or `not_staged`",
-                     "Vectorworks 2026 Update 7", "referenced layers", "viewports"):
+    for required in ("Both live sockets must exactly match", "never changes sockets", "referenced layers",
+                     "historical_circuit_uuid", "tell the user", "private offline snapshot",
+                     "generating build", "one bridge home", "Roll back", "verified empty stage folders",
+                     "Vectorworks 2026 Update 7", "native qualification of this workflow is pending"):
         assert required.lower() in text.lower(), required
+
+
+ROOT = SKILLS.parent
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/claude-config.md",
+                                  "skills/vectorworks-connectcad/SKILL.md"))
+def test_current_recipe(path):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    start = "## ConnectCAD bridge home" if path.endswith("claude-config.md") else "## Create"
+    current_steps = text.split(start, 1)[1].split("\n## ", 1)[0]
+    assert "Run Script" in current_steps and "picker_receipt" not in current_steps
+    assert "stage_id" in current_steps and "picker_script" in current_steps
+    steps = current_steps.split("1. Call `vw_stage_connectcad_circuit`", 1)[1]
+    script = steps.index("Run Script")
+    selection = steps.index("exact worksheet", script)
+    cancel = steps.index("Cancel", selection)
+    verify = steps.index('action="verify"', cancel)
+    cleanup = steps.index('action="cleanup"', verify)
+    assert script < selection < cancel < verify < cleanup

@@ -2,7 +2,7 @@
 
 ## Pieces
 
-- **`vw-plugin/vwmcp/vwmcp_bridge.py`** (0.2.0): installed in the user
+- **`vw-plugin/vwmcp/vwmcp_bridge.py`** (0.3.0): installed in the user
   Plug-ins folder (already on Vectorworks' `sys.path`) together with two
   tables, `vs_types.json` and `vs_safety.json` (see NOTICE). `run_pending()`
   claims the oldest job in `~/.vwmcp/jobs/` by atomic rename (`.json` →
@@ -15,7 +15,7 @@
   count agrees) and refuses functions the safety table lists as crash, hang
   or interactive (the last unless the job has `allow_dialogs`). Captures
   stdout, the last expression (or `result`), and any traceback, and writes
-  `~/.vwmcp/results/<id>.json` atomically. One job per call. Version-stamped
+  `~/.vwmcp/results/<id>.json` atomically. One result per job. Version-stamped
   (`BRIDGE_VERSION`); `vw_ping` and `vw_doctor` compare it. Vectorworks
   caches the imported module: after an upgrade, restart Vectorworks once.
 - **"MCP Run Job" menu command**: two lines of Python that call
@@ -37,7 +37,7 @@
     permission is granted (titles readable), unknown without it.
   - `vwlib.py`: helper library executed *inside* Vectorworks, sent with
     every typed tool call (inline for a 0.1 bridge, by reference from 0.2)
-    so the installed bridge never needs updating for new tools.
+    so ordinary helpers can be refreshed without reinstalling the bridge.
     Must stay Python 3.9-compatible.
   - `app.py`: `DOCUMENT` contextvar set by `require_document`; `vw()` puts
     it into every job of that tool call, so the bridge re-checks the
@@ -45,6 +45,30 @@
     can switch documents between two of our jobs).
   - `journal.py`: per-call revert journal.
   - `tools/generic.py`, `tools/spotlight.py`: the MCP tools.
+
+## ConnectCAD staging
+
+Stage, verify and cleanup each publish one checked job on the happy path.
+Status reads the local record and publishes zero. `cc_runtime.py` executes
+the drawing operations, `cc_drawing.py` checks drawing evidence, and
+`cc_state.py` publishes a private atomic record and generates the exact
+native picker launcher. The installed bridge uses helpers shipped with
+the matching server. The launcher verifies the installed runtime sources
+and caches before calling the native menu. It consumes readiness before
+calling the menu and holds queue and stage locks through dismissal.
+
+The launcher runs through Vectorworks **Tools > Plug-ins > Run Script**.
+The operator confirms the exact worksheet or cancels. Once dismissed,
+a fresh checked verification reports the observed drawing delta. Cleanup
+retains all Circuits and matches the worksheet by its recorded UUID and
+reserved name. The staging record is separate from the revert journal.
+
+On macOS, the host sends jobs and Apple Events under the shared jobs lock.
+The menu rereads its home setting under that lock before claiming and
+holds it through result publication. Picker launch and idle repair take
+the exclusive side. A changed or invalid setting stops a menu claim.
+Repairs check both selected and installed homes before writing.
+[Upgrade and rollback](claude-config.md#connectcad-bridge-home)
 
 ## Why the AppleScript → menu command hop
 

@@ -74,9 +74,12 @@ def manifest() -> dict:
             "Vectorworks Plug-ins folder. Then drag the 'MCP Run Job' command into a menu once "
             "(Tools > Workspaces > Edit Current Workspace > Menus) and restart Vectorworks. "
             "Use vw_revert_last to undo journaled edits one call at a time. "
-            "On macOS Vectorworks 2026 Update 7, ConnectCAD circuit staging supports one socket pair "
-            "and uses separate receipts. Use vw_connectcad_circuit_stage with action=cleanup "
-            "to remove its worksheet."
+            "For a ready ConnectCAD circuit stage, open the returned script in Vectorworks with "
+            "Tools > Plug-ins > Run Script. Confirm the exact worksheet or cancel. Keep bridge jobs "
+            "idle until dismissal, then verify the drawing by stage ID, including after Cancel. "
+            "Use vw_connectcad_circuit_stage with action=cleanup to remove the owned worksheet. "
+            "For upgrades, drain the old workflow and follow the offline archive and matching-home "
+            "instructions in the project README before repairing the bridge."
         ),
         "author": {"name": "giorgiomoroder", "url": "https://github.com/giorgiomoroder"},
         "repository": {"type": "git", "url": "https://github.com/giorgiomoroder/vectorworks-mcp"},

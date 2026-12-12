@@ -57,7 +57,9 @@ It installs [uv](https://docs.astral.sh/uv/) if needed, copies the small
 bridge script and the "MCP Run Job" menu command into your Vectorworks
 Plug-ins folder (`~/Library/Application Support/Vectorworks/2026/Plug-ins/`),
 and adds Vectorworks to Claude Desktop and Claude Code. Your existing Claude Desktop
-settings are kept (a backup is saved next to them).
+settings are kept (a backup is saved next to them). For an existing ConnectCAD
+home, finish the offline cutover before installing or using a different build.
+[ConnectCAD upgrade and rollback](docs/claude-config.md#connectcad-bridge-home)
 
 ### 2. Put "MCP Run Job" in a menu (once, 1 minute)
 
@@ -130,7 +132,7 @@ Vectorworks restart. Claude Code users keep using the installer script.
 | `vw_get_connectcad_schematic` | Read the active document's ConnectCAD devices, sockets and circuits with recorded source and destination names |
 | `vw_trace_connectcad_signal` | Trace recorded circuits downstream or upstream from one socket, continuing only through the exact same IO socket |
 | `vw_stage_connectcad_circuit` | Stage one ConnectCAD circuit in a saved drawing with signal `???` (default), explicit `HDMI`, or explicit `LINE` |
-| `vw_connectcad_circuit_stage` | Read stage status, authorize the native picker, verify its result or clean up the owned worksheet |
+| `vw_connectcad_circuit_stage` | Read local stage status, verify the drawing after picker dismissal or clean up the owned worksheet |
 | `vw_list_symbols`, `vw_insert_symbol` | Symbol definitions by name/folder; place one at x, y(, z) |
 | `vw_list_lighting_devices` | Every Lighting Device: unit, channel, address, purpose, position, type, color, gobo, focus… |
 | `vw_set_lighting_device_fields` | Bulk edit by position + unit number, channel, or uuid |
@@ -205,124 +207,80 @@ to hide the entire ConnectCAD tool group.
 
 ## Create one ConnectCAD circuit
 
-Circuit placement requires macOS Vectorworks 2026 Update 7 (31.7.0, build
-879357). Open a saved `.vwx` drawing at the top level and activate the design
-layer containing both devices. Drawings with referenced layers or viewports are
-outside the supported write scope. For this first release, the drawing can
-contain Generic or VideoDA Devices, Sockets, Circuits, and regular geometry.
-The write tools refuse External devices and unclassified plug-in objects
-anywhere in the drawing.
-This workflow supports one unused native Device profile `OUT` socket and one
-unused `IN` socket. Both must exactly match the requested signal, with `???`
-as the default and `signal="HDMI"` or `signal="LINE"` as explicit options.
-The tools leave socket signals and connectors unchanged.
-Use regular devices with unambiguous worksheet names. Use `vw_get_connectcad_schematic`
-to find the Device and socket UUIDs. Set `VWMCP_TOOLS_OFF=connectcad` in the
-server environment and restart the session to hide the entire group.
+The circuit writer checks for macOS Vectorworks 2026 Update 7 (build 879357).
+Native qualification of the rebuilt workflow is pending. For a disposable
+control, open a saved `.vwx` at the top level and activate the design layer
+containing both Generic or VideoDA Devices. Choose one unused native profile
+OUT and IN socket. Both socket signals must exactly match `???` (default),
+`signal="HDMI"`, or `signal="LINE"`. The workflow preserves socket signals and
+connectors. Use `vw_get_connectcad_schematic` to find the Device and socket
+UUIDs. The writer refuses incomplete drawing coverage, referenced layers,
+unresolved aliases and ambiguous endpoint names.
 
-The public HDMI workflow passed native attachment and save/reopen checks on
-a disposable drawing. The HDMI bundle was installed in Claude Desktop and
-checked over direct MCP from the installed runtime. The Claude chat check
-hit the usage limit before tool execution.
-
-On December 10, 2026, the public LINE workflow added one attached circuit
-in a disposable drawing. Verification through the extracted MCPB and an
-independent wheel server returned the same circuit UUID. Saving and reopening
-preserved that UUID and the original circuit records. The staging worksheet
-was absent.
-
-If Apple Events cannot reach Vectorworks, select `manual` under **Vectorworks
-job trigger** in the extension settings or set `VWMCP_TRIGGER=manual` in a
-stdio configuration. Run **Tools > MCP Run Job** for each queued bridge job
-while the call is waiting. Staging a new worksheet queues up to three jobs.
-The native picker still opens through **Run Script** in either trigger mode.
+In manual mode, use **Tools > MCP Run Job** once per queued bridge job
+while the call waits. The extension setting is **Vectorworks job trigger**.
+For stdio use `VWMCP_TRIGGER=manual`. Use **Run Script** for the native
+picker in either mode.
 
 1. Call `vw_stage_connectcad_circuit` with the canonical absolute
-   `document_path` and the source and destination Device and socket UUIDs.
-   Omit `signal` for `???`, or pass `signal="HDMI"` or `signal="LINE"`. Keep the
-   returned `stage_id` and reserved `signal`. An identical pending pair and signal
-   returns the existing stage. Another signal for that pair or a different
-   pair in the same drawing returns `stage_busy`.
-2. Generate and retain a fresh UUIDv4 as `attempt_id`. Call
-   `vw_connectcad_circuit_stage` with `action="authorize"`, `stage_id`, and that
-   ID. An `authorized` response supplies `picker_script`, `picker_receipt`, and
-   `worksheet_name`. Use `action="status"` to check progress locally.
-3. Before opening the picker, get the expected launch ID and authorized
-   revision from the last two arguments of the exact launcher's final
-   literal `_run_native_picker(...)` call or from the matching `authorized`
-   row in the private stage database. Read the database in read-only mode
-   and match the row by stage ID and retained attempt ID. Its payload
-   stores the launch ID as `operation_id` and the authorized revision as
-   `launch_revision`. Confirm the launch ID matches the
-   `<launch_id>.picker.py` filename. Keep the returned authorization for the
-   remaining checks and use the invoking receipt only for comparison.
-   Confirm the bridge has no queued or running jobs. Keep exclusive control
-   of Vectorworks from launch through dismissal. Open the exact
-   `picker_script` through **Tools > Plug-ins > Run Script**.
-   The script checks the drawing, layer, endpoints, worksheet, and original
-   circuit census before opening **Make Connections from List**. Keep the
-   bridge idle until the picker closes. Make no bridge calls, including
-   document and layer queries, and claim no jobs while it is open.
-4. Select the exact `worksheet_name`. Before clicking **OK**, read the exact
-   private file at `picker_receipt`. Confirm its `version` is `1`, its `state`
-   is `invoking`, and its `launch_id` and `revision` match the values
-   recorded before launch. Match the receipt's `stage_id`, saved drawing
-   name and path (`document.name` and `document.path`), layer name and UUID,
-   and worksheet name and UUID to the authorization. If the authorization
-   contains `signal`, require the same explicit value in the receipt. For
-   legacy absent-key stages, require that the receipt also omits `signal`
-   and use `???`. Cancel if the receipt is missing, a check fails, or the
-   selection cannot be confirmed.
-5. Once the picker is closed and the original attempt can no longer submit,
-   call `action="verify"` with the original `attempt_id`. Use
-   `picker_outcome="submitted"` if the operator clicked **OK**. Use
-   `"cancelled_before_submit"` if the operator confirms **OK** was never
-   clicked, including a script that was never opened. Use `"unobserved"` when
-   the outcome is uncertain, and wait to verify while the picker may still
-   be open. `verified` returns the attached circuit's UUID. Status may later
-   show a historical `verified_receipt`. A verify replay checks the live
-   drawing and can report `drift` after edits or Undo.
-6. Call `action="cleanup"` separately to remove the owned worksheet when the
-   stage allows it. The verified circuit remains in the drawing. Stage
-   operations use their own receipts outside the `vw_revert_last` journal.
+   `document_path`, both Device and socket UUIDs, and the signal. Keep the
+   `stage_id`, `worksheet_name`, and the exact `picker_script` from a
+   `ready` result. An identical pending request returns the existing stage.
+   Another pair or signal for the same drawing can return `stage_busy`.
+2. Wait for the queue to settle and take exclusive control of Vectorworks.
+   Open the exact returned `picker_script` through **Tools > Plug-ins >
+   Run Script**. In **Make Connections from List**, confirm the exact worksheet
+   named by `worksheet_name` before clicking **OK**. Cancel if it differs
+   or you cannot confirm it. Keep the bridge idle through dismissal, with
+   no jobs, claims, document queries or Apple Events.
+3. After dismissal call `vw_connectcad_circuit_stage` with `action="verify"`
+   and the same `stage_id`, including after Cancel. `verified` returns the
+   freshly observed Circuit UUID. If a Circuit verifies after a reported
+   Cancel, preserve it and tell the user about the discrepancy.
+   `no_change` means a normal picker return and no change in the Circuit,
+   endpoint and worksheet checks.
+   `drift` means observed drawing evidence disagrees with the stage.
+   `unresolved` means the drawing or outcome could not be established.
+4. When eligible, call `vw_connectcad_circuit_stage` with `action="cleanup"`
+   and the same ID. `cleaned` confirms removal of the owned worksheet and
+   retirement of its stage files. All Circuits stay in the drawing.
+   An unused `ready` stage can go straight to cleanup. Use Vectorworks to
+   edit or remove a Circuit by its verified UUID.
 
-If the authorization reply is lost, retain the original `attempt_id` and
-reconcile with `verify`. An unchanged drawing after a confirmed cancellation
-can return `retry_ready`; generate a fresh ID for the next authorization.
-A submitted picker with no circuit, an unobserved outcome, or an unresolved
-mutation keeps the stage reserved. Recover with the original bridge home and
-target drawing. Inspect `status`, establish through the controlling operator
-or trusted independent evidence that the old picker is closed and cannot
-submit, then use the original ID to verify the observed outcome. If the
-invocation lacks a return receipt and the original process may still be
-alive, the stage stays reserved. Cleanup can reconcile interrupted worksheet
-work after quiescence and exact ownership are proven.
+`action="status"` reads local state without sending a job. A reported
+`historical_circuit_uuid` describes a past verification. Explicit Verify
+rereads the drawing and may report a different verdict. Wait for a busy
+picker and queue to settle. On `unknown_stage`, check the ID and home.
+Treat `invalid`, `refused`, `uncertain`, `incomplete`, `drift` and
+`unresolved` as reasons to stop and inspect before starting new work.
+After a lost stage response, let the queue settle and recover the stage
+using the identical request. Never reopen a consumed picker or replay
+an uncertain write. Keep Undo and saving under the user's control.
 
-Each new stage persists its immutable requested signal. Only a missing key
-on a legacy stage means `???`; explicit null, empty, or unsupported stored
-values refuse descriptively. Neither current sockets nor worksheet contents
-can change the reservation. Edited socket or worksheet signals refuse launch;
-a new circuit with a different signal cannot verify. Legacy receipt shapes
-remain unchanged, and in-flight attempts must not be regenerated to migrate them.
+If creation was interrupted, search Resource Manager for the reserved name
+`MCP ConnectCAD <stage_id>`. Match the saved drawing, layer, worksheet
+name and recorded worksheet UUID before using cleanup. The reserved name
+alone is a search hint. After an interrupted cleanup, retry by ID while
+the record exists and the ownership checks still hold. At idle
+`vw_doctor(fix=True)` can retire verified empty stage folders. If ownership
+or the drawing is uncertain, inspect and resolve the drawing manually.
+After resolution and with every writer stopped, privately archive the
+stuck record and script outside the bridge home. Preserve evidence on
+disk or setting failures and repair the matching setup before resuming.
+[Upgrade, rollback and recovery](docs/claude-config.md#connectcad-bridge-home)
 
-Before upgrading or rolling back, recover active work with the build that
-generated it, the same bridge home, and the original drawing and layer.
-Keep competing servers, triggers, and older Doctor processes off the home.
-Close every picker, reconcile its outcome, settle all issued bridge jobs,
-and finish every active stage as `cleaned` or `not_staged`. Stop the
-generating build's producers and recheck for queued or running jobs, active
-stages, and open pickers before switching. If recovery is unresolved, keep
-the home reserved for that build. Recovery never resubmits a picker
-automatically.
+### Earlier native measurements
 
-The earlier HDMI build rejects explicit `LINE` stage records, including
-terminal history. After active LINE stages are drained, it can stage new
-work because its active-stage lookup skips `cleaned` and `not_staged`
-records. Preserve terminal LINE records and their evidence, and use a
-LINE-aware build for later status or history lookup. Keep pre-HDMI builds
-out of active LINE recovery because they lack the HDMI build's signal
-validation.
-[Claude configuration](docs/claude-config.md#connectcad-bridge-home)
+In the earlier December 2026 HDMI pilot, a disposable drawing passed native
+attachment and save/reopen checks. The installed Claude Desktop bundle was
+checked over direct MCP. The Claude chat check hit the usage limit before
+tool execution. [HDMI fork pilot](docs/vs-notes.md#connectcad-fork-pilot-on-vectorworks-2026-update-7)
+
+On December 10, 2026, the earlier LINE workflow added one attached circuit in
+a disposable drawing. The extracted MCPB and an independent wheel server
+verified the same Circuit UUID. Save and reopen preserved that UUID and the
+original circuits. The staging worksheet was absent.
+[LINE native verification](docs/vs-notes.md#public-line-workflow-2026-12-10)
 
 ## Skills for Claude
 
@@ -372,7 +330,8 @@ anywhere except through your Claude app.
   To undo one journaled edit, use `vw_revert_last`. That also deletes the
   objects a raw Python call (`vw_exec_python`) created, even if the script
   stopped halfway. ConnectCAD worksheet removal uses
-  `vw_connectcad_circuit_stage(action="cleanup")`.
+  `vw_connectcad_circuit_stage(action="cleanup")`. Its Circuit is outside
+  the revert journal. Use Vectorworks to edit or remove the verified Circuit.
   What raw Python changed on existing objects (moves, attributes,
   deletions) can only be undone with Cmd-Z.
 - **Bulk edits are all-or-nothing.** If any device in a bulk edit can't be
