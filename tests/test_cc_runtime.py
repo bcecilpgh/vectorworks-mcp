@@ -54,7 +54,8 @@ def embedded(tmp_path, monkeypatch):
                 origins[loaded.name].read_bytes()).digest()
         assert runtime is not cc_runtime
         assert runtime.__cached__ is None or not Path(runtime.__cached__).exists()
-        # Synthetic census only. Leave the installed source bytes untouched.
+        # Simulate a supported drawing and census in this fixture only.
+        monkeypatch.setattr(drawing, "sys", SimpleNamespace(platform="darwin"))
         monkeypatch.setattr(drawing, "_profile_member_count", lambda vs, group: vs.NumObj(group))
         yield SimpleNamespace(package=package, home=home, runtime=runtime, drawing=drawing,
                               state=state, bridge=bridge, name=name)
