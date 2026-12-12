@@ -76,3 +76,10 @@ def test_current_recipe(path):
     verify = steps.index('action="verify"', cancel)
     cleanup = steps.index('action="cleanup"', verify)
     assert script < selection < cancel < verify < cleanup
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/claude-config.md"))
+def test_macos_setup_uses_a_matched_wheel(path):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    assert "VWMCP_SOURCE" in text and "VWMCP_WHEEL_SHA256" in text
+    assert "install-macos.sh | bash" not in text

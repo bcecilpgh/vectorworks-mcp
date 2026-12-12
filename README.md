@@ -15,7 +15,7 @@ to compile. Spotlight first: read and bulk-edit Lighting Devices, check
 hanging positions, pull paperwork, place symbols, look at the drawing through
 a screenshot, and run any Vectorworks Python when you need more.
 
-- **Mac-native.** Pure Python, no C++ SDK, no compiling. One-line installer.
+- **Mac-native.** Pure Python, no C++ SDK or compiling. Wheel-based setup.
   The Mac is the primary platform here, not a fallback.
 - **Spotlight-first.** Channels, addresses, purposes, colors, gobos, positions,
   paperwork. Validated on a real 216-device plot.
@@ -45,20 +45,26 @@ a screenshot, and run any Vectorworks Python when you need more.
 You need: Vectorworks 2026, and [Claude Desktop](https://claude.ai/download)
 and/or [Claude Code](https://claude.com/claude-code).
 
-### 1. Run the installer (2 minutes)
+### 1. Run setup with the matching wheel
 
-Open **Terminal** (Applications > Utilities) and paste:
+Get the qualified wheel, its independently recorded SHA-256 digest, and the
+installer script from the same build. Finish the offline cutover first if
+the bridge home has legacy staging data. Quit Claude Desktop and Claude Code,
+then run
+from the matching source checkout in Terminal:
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/giorgiomoroder/vectorworks-mcp/main/scripts/install-macos.sh | bash
+VWMCP_SOURCE="/absolute/path/to/vwmcp-<version>-py3-none-any.whl"
+VWMCP_WHEEL_SHA256="<qualified SHA-256>"
+VWMCP_SOURCE="$VWMCP_SOURCE" VWMCP_WHEEL_SHA256="$VWMCP_WHEEL_SHA256" \
+  VW_VERSION=2026 bash scripts/install-macos.sh
 ```
 
-It installs [uv](https://docs.astral.sh/uv/) if needed, copies the small
-bridge script and the "MCP Run Job" menu command into your Vectorworks
-Plug-ins folder (`~/Library/Application Support/Vectorworks/2026/Plug-ins/`),
-and adds Vectorworks to Claude Desktop and Claude Code. Your existing Claude Desktop
-settings are kept (a backup is saved next to them). For an existing ConnectCAD
-home, finish the offline cutover before installing or using a different build.
+Keep the original wheel at that path. Setup checks its bytes against the
+supplied digest and registers that wheel with each Claude client. It
+installs the matching bridge and **MCP Run Job** in the Vectorworks user
+Plug-ins folder. Existing client configuration is backed up before it
+is changed. The stdio server and installed bridge must use the same home.
 [ConnectCAD upgrade and rollback](docs/claude-config.md#connectcad-bridge-home)
 
 ### 2. Put "MCP Run Job" in a menu (once, 1 minute)
@@ -98,12 +104,11 @@ The first time, macOS asks whether Claude may control Vectorworks.
 Click **Allow**. You should get back your Vectorworks version and the name
 of your open drawing.
 
-If that fails, run the self-check in Terminal; it looks at the bridge, both
-Claude configs, the Vectorworks process and the runtime folder without
-touching Vectorworks:
+If that fails, run Doctor in Terminal using the wheel and home from setup.
+It checks the bridge, both Claude configs, the process and the runtime folder.
 
 ```bash
-uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp doctor
+VWMCP_VW_VERSION=2026 VWMCP_HOME="$HOME/.vwmcp" uvx --from "$VWMCP_SOURCE" vwmcp doctor
 ```
 
 ---
@@ -112,12 +117,12 @@ uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp doctor
 
 Download `vectorworks-mcp-<version>.mcpb` from the
 [releases](https://github.com/giorgiomoroder/vectorworks-mcp/releases) (or
-build it: `uv run python scripts/build-mcpb.py`), double-click it, and
-Claude Desktop installs the server with its own Python (via `uv`). Set the
-Vectorworks version when asked. Then say "check the Vectorworks MCP setup":
-`vw_doctor(fix=True)` installs the bridge into your Plug-ins folder, and the
-only manual step left is step 2 above (drag "MCP Run Job" into a menu) plus a
-Vectorworks restart. Claude Code users keep using the installer script.
+build it with `uv run python scripts/build-mcpb.py`). Choose the matching
+bundle when upgrading. Double-click it to install the server via `uv` and
+choose the Vectorworks version. The bundle uses `${HOME}/.vwmcp`. Complete
+any ConnectCAD cutover for that home, then run `vw_doctor(fix=True)` from
+the matching server while idle. Add **MCP Run Job** to a menu and restart
+Vectorworks. Claude Code uses the wheel setup above.
 
 ## Tools
 
@@ -372,17 +377,16 @@ When reporting a problem, please use the
 
 | Symptom | Fix |
 |---|---|
-| Anything, first step | `uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp doctor` (add `--fix` to clear stale job files). Ask Claude for a screenshot to see what Vectorworks is showing. |
-| "did not pick up the job" | Open a drawing, close any dialog or open menu (a right-click menu counts), and check **MCP Run Job** is in a menu (step 2, part 4). Run it once by hand; it should do nothing silently. |
+| Anything, first step | Run Doctor with the same wheel, version and home used for setup. Ask Claude for a screenshot to see what Vectorworks is showing. |
+| "did not pick up the job" | Open a drawing, close any dialog or open menu (a right-click menu counts), and check **MCP Run Job** is in a menu (step 2 above). Run it once by hand; it should do nothing silently. |
 | "is not running" / "still starting" | Open Vectorworks and wait a few seconds. |
 | A "Script Errors" window in Vectorworks | Should be rare since bridge 0.2 (calls are checked first). Click OK; ask Claude to run `vw_doctor`: an old bridge or missing check tables beside it are the usual cause, and `vw_doctor(fix=True)` reinstalls them (then restart Vectorworks once so it loads the new bridge). |
 | "No document is open (only the start screen)" | Open a drawing. Jobs sent to the start screen crash Vectorworks, so Claude refuses them. |
 | Nothing works and you don't know why | Ask Claude to "check the Vectorworks MCP setup" (`vw_doctor`; with fix it reinstalls a missing bridge). It never touches Vectorworks itself. |
-| `vw_ping` warns about bridge version | Re-run the installer (or `uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp install-plugin`). |
+| `vw_ping` warns about bridge version | After draining outstanding work, use the matching server and home to repair the bridge, then restart Vectorworks. |
 | Nothing happens, no macOS permission prompt | System Settings ▸ Privacy & Security ▸ Automation: allow Claude (or Terminal) to control Vectorworks 2026. |
-| `vwmcp doctor` says several Vectorworks versions are installed | Run the installer once per version you use (`VW_VERSION=2027 bash install-macos.sh`); each server entry then names its version. |
+| `vwmcp doctor` says several Vectorworks versions are installed | Set `VW_VERSION` explicitly for wheel setup. Each registered server names its version. |
 | `vw_ping` warns the Vectorworks version is untested | It may work; save first, check results, and please open an issue either way. |
-| Different Vectorworks version | `VW_VERSION=2025 bash install-macos.sh`: installs the bridge for that version and registers a server with `VWMCP_VW_VERSION` set. Only 2026 is tested. |
 | Two versions at once (e.g. 2026 and 2027) | Run the installer once per version. Each gets its own server (`vectorworks`, `vectorworks-2027`), job folder and journal; see `docs/claude-config.md`. |
 
 ## Manual configuration

@@ -1,6 +1,13 @@
 # Claude configuration
 
-The installer does this for you. To do it by hand:
+The macOS installer registers the qualified local wheel for both clients.
+Supply its absolute path in `VWMCP_SOURCE` and the independently captured
+digest in `VWMCP_WHEEL_SHA256`. Keep the wheel at the registered path.
+[Wheel setup](../README.md#1-run-setup-with-the-matching-wheel)
+
+For manual registration, use the same wheel, Vectorworks version and
+canonical bridge home as the installer. The examples use placeholders
+for the wheel and home paths. Restart both clients after an upgrade.
 
 ## Claude Desktop
 
@@ -13,7 +20,11 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`
   "mcpServers": {
     "vectorworks": {
       "command": "/opt/homebrew/bin/uvx",
-      "args": ["--from", "git+https://github.com/giorgiomoroder/vectorworks-mcp", "vwmcp"]
+      "args": ["--from", "/absolute/path/to/vwmcp-<version>-py3-none-any.whl", "vwmcp"],
+      "env": {
+        "VWMCP_VW_VERSION": "2026",
+        "VWMCP_HOME": "/absolute/path/to/bridge-home"
+      }
     }
   }
 }
@@ -27,7 +38,9 @@ Restart Claude Desktop afterwards.
 ## Claude Code
 
 ```bash
-claude mcp add --scope user vectorworks -- uvx --from git+https://github.com/giorgiomoroder/vectorworks-mcp vwmcp
+claude mcp add --scope user vectorworks \
+  -e VWMCP_VW_VERSION=2026 -e VWMCP_HOME=/absolute/path/to/bridge-home \
+  -- uvx --from "/absolute/path/to/vwmcp-<version>-py3-none-any.whl" vwmcp
 ```
 
 Or in a project's `.mcp.json`:
@@ -37,7 +50,11 @@ Or in a project's `.mcp.json`:
   "mcpServers": {
     "vectorworks": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/giorgiomoroder/vectorworks-mcp", "vwmcp"]
+      "args": ["--from", "/absolute/path/to/vwmcp-<version>-py3-none-any.whl", "vwmcp"],
+      "env": {
+        "VWMCP_VW_VERSION": "2026",
+        "VWMCP_HOME": "/absolute/path/to/bridge-home"
+      }
     }
   }
 }
@@ -142,7 +159,8 @@ One server process serves one Vectorworks. To keep using 2026 while trying
 2027, register a second server with its own version and folder:
 
 ```bash
-VW_VERSION=2027 bash scripts/install-macos.sh
+VWMCP_SOURCE="/absolute/path/to/vwmcp-<version>-py3-none-any.whl" \
+  VWMCP_WHEEL_SHA256="<qualified SHA-256>" VW_VERSION=2027 bash scripts/install-macos.sh
 ```
 
 That installs the bridge into the 2027 user Plug-ins folder (pointing at
@@ -154,7 +172,7 @@ Vectorworks' migration copy it: it lives in the user Plug-ins folder as
 server has its own journal, so `vw_revert_last` can't cross over. In Claude,
 tools appear twice, prefixed by server name; say which version you mean.
 `vwmcp doctor` checks one server at a time: run it with that server's
-environment (`VWMCP_VW_VERSION=2027 VWMCP_HOME=~/.vwmcp-2027 vwmcp doctor`).
+environment and use the same wheel registered for that server.
 
 ## Claude Desktop extension bundle (.mcpb)
 

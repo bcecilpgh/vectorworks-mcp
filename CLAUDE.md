@@ -114,7 +114,8 @@ before changing anything that touches Vectorworks.
   a Script Errors alert in `in_front` carries the tail of Vectorworks'
   "Error Output" file (`error_output`), so the error can be read without
   clicking.
-- `scripts/install-macos.sh`: one-line installer (uv, bridge, Claude Desktop + Code config).
+- `scripts/install-macos.sh`: verifies the qualified wheel digest, registers the exact
+  wheel in Claude Desktop and Code, and points the installed bridge at the same home.
   `scripts/install-windows.ps1` parses under PowerShell 5.1 but has not been run
   live; the Windows tester installed from a checkout with `uv run vwmcp install-plugin`.
 
