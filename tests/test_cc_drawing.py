@@ -328,7 +328,8 @@ def test_lookup_refusals(fixture, damage, error):
     elif damage == "socket-uuid-zero":
         vs.objects[out]["uuid"] = "00000000-0000-0000-0000-000000000000"
     elif damage == "profile-owner-duplicate":
-        vs.objects[dst]["profile"] = group
+        other, _ = vs.device("Spare", "IN", "IN")
+        vs.objects[other]["profile"] = group
     elif damage == "device-unreachable":
         vs.expanded.remove(src)
     elif damage == "socket-missing":
@@ -359,8 +360,10 @@ def test_lookup_refusals(fixture, damage, error):
         vs.socket(group, " out 1 ", "OUT", "LINE")
     elif damage == "nested-profile":
         vs.objects[group]["kind"] = 15
-    with pytest.raises(getattr(drawing, error)):
+    with pytest.raises(getattr(drawing, error)) as refused:
         drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+    if damage == "profile-owner-duplicate":
+        assert str(refused.value) == "Expected exactly one Device profile owner for the source Socket"
 
 
 def test_model_socket_identity(fixture):
@@ -444,30 +447,52 @@ def test_changed_profile_start_refuses_before_list_api(fixture, monkeypatch, cha
     assert list_starts == []
 
 
-@pytest.mark.parametrize("change", ["empty", "truncated", "extra", "substituted", "reordered", "repeated", "raised"])
+@pytest.mark.parametrize("change", [
+    "unchanged", "empty", "truncated", "extra", "substituted", "reordered", "repeated", "raised",
+])
 def test_shallow_profile_disagreement(fixture, monkeypatch, change):
-    vs, record, ids, (src, _, _, _, _, _) = fixture
+    vs, record, ids, (src, _, dst, _, _, _) = fixture
     group = vs.profile(src)
     members = vs.profile_members[group]
+    source_first = members[0]
     substitute = vs.obj(2, parent=group, expanded=False)
-    output = {
-        "empty": [], "truncated": members[:-1], "extra": members + [substitute],
-        "substituted": members[:-2] + [substitute, members[-1]],
-        "reordered": members[:1] + members[1:3][::-1] + members[3:],
-        "repeated": members[:-2] + [members[0], members[-1]], "raised": members,
+    count_error = "Incomplete Device profile walk"
+    identity_error = "Device profile walks disagree on member identity or order"
+    traversal_error = ValueError("shallow callback traversal failed")
+    output, reason = {
+        "unchanged": (members, None),
+        "empty": ([], count_error),
+        "truncated": (members[:-1], count_error),
+        "extra": (members + [substitute], count_error),
+        "substituted": (members[:-2] + [substitute, members[-1]], identity_error),
+        "reordered": (members[:1] + members[1:3][::-1] + members[3:], identity_error),
+        "repeated": (members[:-2] + [source_first, members[-1]], identity_error),
+        "raised": (members, "Unable to read ConnectCAD drawing during pair"),
     }[change]
+    original = vs.ForEachObjectInList
+    starts = set()
 
     def shallow(collect, options, traversal, first):
-        assert (options, traversal, first) == (0, 0, members[0])
+        starts.add(first)
+        if first != source_first:
+            return original(collect, options, traversal, first)
+        assert (options, traversal) == (0, 0)
         for member in output:
             collect(member)
         if change == "raised":
-            raise ValueError("shallow callback traversal failed")
+            raise traversal_error
 
     monkeypatch.setattr(vs, "ForEachObjectInList", shallow)
     scope = drawing.scan(vs)
-    with pytest.raises(drawing.Unreadable):
+    if reason is None:
+        assert drawing.pair(vs, scope, ids, "LINE") == {side: record[side] for side in ids}
+        assert starts == {source_first, vs.FInGroup(vs.profile(dst))}
+        return
+
+    with pytest.raises(drawing.Unreadable) as refused:
         drawing.pair(vs, scope, ids, "LINE")
+    assert str(refused.value) == reason
+    assert refused.value.__cause__ is (traversal_error if change == "raised" else None)
     assert drawing.delta(vs, record, scope)[0] == "unresolved"
 
 
