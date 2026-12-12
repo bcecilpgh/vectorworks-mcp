@@ -241,7 +241,15 @@ def _profile_member_count(vs, group):
     raise Unreadable("No independent profile member count has been qualified")
 
 
-def _sockets(vs, device):
+def _require_unrelated_pio(vs, name, parametric):
+    if name in _ALIAS_CANDIDATES:
+        raise Unreadable("Unqualified ConnectCAD alias candidate: " + name)
+    signature = _UNRELATED_SIGNATURES.get(name)
+    if not signature or not signature <= _signature(vs, parametric, name):
+        raise Unreadable("Unclassified plug-in in ConnectCAD lookup: " + name)
+
+
+def _sockets(vs, device, scope):
     group = vs.GetCustomObjectProfileGroup(device)
     if _nil(group):
         return []
@@ -256,6 +264,16 @@ def _sockets(vs, device):
         if name == "Socket":
             fields = _fields(vs, member, parametric, name, ("name", "type", "signal"))
             sockets.append((member, _uuid(vs, member, "profile Socket"), fields))
+        elif name == "Device":
+            reached = scope["plugins"].get(str(member))
+            if reached is None or reached[1] != "Device":
+                raise Unreadable("Expanded drawing coverage misses a profile Device")
+        elif name == "Circuit":
+            uuid = _uuid(vs, member, "profile Circuit")
+            if not _same(scope["circuits"].get(uuid), member):
+                raise Unreadable("Expanded drawing coverage misses a profile Circuit")
+        elif name is not None:
+            _require_unrelated_pio(vs, name, parametric)
     if length != count:
         raise Unreadable("Incomplete Device profile walk")
     return sockets
@@ -265,18 +283,18 @@ def _key(value):
     return value.strip().casefold()
 
 
-def _devices(vs, plugins):
+def _devices(vs, scope):
     devices = []
-    for handle, name, parametric in plugins.values():
+    for handle, name, parametric in scope["plugins"].values():
         if name == "Device":
             fields = _fields(vs, handle, parametric, name, ("name", "type"))
-            devices.append((handle, fields, _sockets(vs, handle)))
-        elif name in _ALIAS_CANDIDATES:
-            raise Unreadable("Unqualified ConnectCAD alias candidate: " + name)
+            if _key(fields["type"]) == "external":
+                raise Unreadable("Unqualified ConnectCAD alias candidate: External Device type")
+            if "<ext>" in _key(fields["name"]):
+                raise Unreadable("Unqualified ConnectCAD alias candidate: Device name marker <EXT>")
+            devices.append((handle, fields, _sockets(vs, handle, scope)))
         elif name != "Socket":
-            signature = _UNRELATED_SIGNATURES.get(name)
-            if not signature or not signature <= _signature(vs, parametric, name):
-                raise Unreadable("Unclassified plug-in in ConnectCAD lookup: " + name)
+            _require_unrelated_pio(vs, name, parametric)
     return devices
 
 
@@ -314,7 +332,7 @@ def pair(vs, scan, ids, signal):
     """Resolve exact Device and Socket pins for an ordered source/destination."""
     _signal(signal)
     plugins = scan["plugins"]
-    devices = _devices(vs, plugins)
+    devices = _devices(vs, scan)
     active = scan["active"]
     selected = {}
     for end, _, direction in _ENDS:
@@ -331,7 +349,11 @@ def pair(vs, scan, ids, signal):
         owner, fields, sockets, socket_fields = owners[0]
         if not _same(owner, device):
             raise Mismatch("The " + end + " Socket belongs to another Device")
-        if not _same(vs.GetLayer(owner), active) or not _same(vs.GetParent(owner), active):
+        layer, parent = vs.GetLayer(owner), vs.GetParent(owner)
+        if _object_type(vs, layer) != 31:
+            raise Unreadable("Invalid layer handle for the " + end + " Device")
+        _object_type(vs, parent)
+        if not _same(layer, active) or not _same(parent, active):
             raise Mismatch("The " + end + " Device must be top-level on the active design layer")
         if fields["type"] not in ("Generic", "VideoDA"):
             raise Mismatch("Unsupported " + end + " Device type")

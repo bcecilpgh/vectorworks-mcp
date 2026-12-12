@@ -388,6 +388,78 @@ def test_selected_plugin_type(fixture):
         drawing.pair(vs, drawing.scan(vs), ids, "LINE")
 
 
+@pytest.mark.parametrize("kind,name,reason", [
+    ("External", "Other", "External Device"),
+    ("Generic", "VDA2 <EXT>", "Device name marker"),
+])
+def test_unqualified_device_alias(fixture, kind, name, reason):
+    vs, record, ids, _ = fixture
+    added = vs.circuit(ATTACHED_FIELDS.copy(), layer=vs.active)
+    assert drawing.delta(vs, record, drawing.scan(vs)) == ("verified", vs.GetObjectUuid(added), None)
+    vs.device(name, "Spare", "OUT", device_type=kind)
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Unreadable, match=reason):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
+
+
+@pytest.mark.parametrize("name,fields,expanded,reason", [
+    ("CC Adaptor", {}, False, "alias candidate: CC Adaptor"),
+    ("Unrecognized", {}, False, "Unclassified plug-in.*Unrecognized"),
+    ("Lighting Device", {}, False, "Unclassified plug-in.*Lighting Device"),
+    ("Lighting Device", {"UniverseAddress": ""}, False, None),
+    ("Device", {"name": " VDA2 ", "type": "CustomPanel"}, False, "coverage.*profile Device"),
+    ("Circuit", FREE_FIELDS, False, "coverage.*profile Circuit"),
+    ("Device", {"name": "Spare", "type": "CustomPanel"}, True, None),
+    ("Circuit", FREE_FIELDS, True, None),
+], ids=["alias", "unknown", "unsupported-signature", "unrelated", "hidden-device", "hidden-circuit",
+        "covered-device", "covered-circuit"])
+def test_profile_pio_lookup_domain(fixture, name, fields, expanded, reason):
+    vs, record, ids, (src, _, _, _, _, _) = fixture
+    group = vs.profile(src)
+    plug_in = vs.obj(86, name, fields.copy(), parent=group, expanded=expanded)
+    vs.identify(plug_in)
+    vs.profile_members[group].append(plug_in)
+    assert (plug_in in vs.expanded) == expanded
+    scope = drawing.scan(vs)
+    if reason is None:
+        assert drawing.pair(vs, scope, ids, "LINE") == {end: record[end] for end in ids}
+    else:
+        with pytest.raises(drawing.Unreadable, match=reason):
+            drawing.pair(vs, scope, ids, "LINE")
+        assert drawing.delta(vs, record, scope)[0] == "unresolved"
+
+
+def test_alias_refusal_precedes_unrelated_signature(fixture, monkeypatch):
+    vs, _, ids, (src, _, _, _, _, _) = fixture
+    name = "CC Adaptor"
+    group = vs.profile(src)
+    plug_in = vs.obj(86, name, {"name": "Other"}, parent=group, expanded=False)
+    vs.profile_members[group].append(plug_in)
+    monkeypatch.setitem(drawing._UNRELATED_SIGNATURES, name, {"name"})
+    with pytest.raises(drawing.Unreadable, match="alias candidate: CC Adaptor"):
+        drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+
+
+@pytest.mark.parametrize("end,field,value,phase", [
+    ("source", "layer", "nil", "unresolved"),
+    ("source", "layer", "invalid", "unresolved"),
+    ("source", "layer", "group", "unresolved"),
+    ("destination", "parent", "nil", "unresolved"),
+    ("destination", "parent", "invalid", "unresolved"),
+    ("source", "layer", "other-layer", "drift"),
+    ("destination", "parent", "group", "drift"),
+])
+def test_delta_device_placement(fixture, end, field, value, phase):
+    vs, record, _, (src, _, dst, _, _, _) = fixture
+    added = vs.circuit(ATTACHED_FIELDS.copy(), layer=vs.active)
+    assert drawing.delta(vs, record, drawing.scan(vs)) == ("verified", vs.GetObjectUuid(added), None)
+    placement = {"nil": 0, "invalid": 9999, "group": vs.obj(11), "other-layer": vs.add_layer("Other")}
+    vs.objects[src if end == "source" else dst][field] = placement[value]
+    observed, candidate, reason = drawing.delta(vs, record, drawing.scan(vs))
+    assert observed == phase and candidate is None and reason
+
+
 def test_unknown_signal(fixture):
     vs, record, _, _ = fixture
     record["signal"] = "hdmi"
