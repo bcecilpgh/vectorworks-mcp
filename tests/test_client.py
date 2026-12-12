@@ -4,7 +4,7 @@ import threading
 import pytest
 import vwmcp_bridge
 
-from vwmcp.client import Bridge, BridgeTimeout, TriggerError
+from vwmcp.client import Bridge, BridgeError, BridgeTimeout, TriggerError
 
 
 class FakeExecutor:
@@ -75,52 +75,51 @@ def test_result_file_is_consumed(root, fake_vs):
     assert list((root / "results").glob("*.json")) == []
 
 
-def test_tracked_job_protects_preparation_before_publishing(root, fake_vs):
-    bridge = make_bridge(root, FakeExecutor(root, fake_vs))
+@pytest.mark.parametrize("warm", [False, True])
+def test_legacy_refuses_first_use_and_warm_bridge(root, fake_vs, monkeypatch, warm):
+    import os
+    import time
+
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    trigger = FakeExecutor(root, fake_vs)
+    bridge = make_bridge(root, trigger)
+    if warm:
+        assert bridge.run("42")["value"] == 42
+        assert bridge.supports_libs()
+    jobs, results = root / "jobs", root / "results"
+    jobs.mkdir(parents=True, exist_ok=True)
+    results.mkdir(exist_ok=True)
+    marker = root / "connectcad-stages" / "protected_jobs" / "stranded"
+    marker.parent.mkdir(parents=True)
+    paths = (marker, jobs / "stranded.cancelled", jobs / "other.tmp", results / "stranded.json")
+    old = time.time() - 7200
+    for i, path in enumerate(paths):
+        path.write_bytes(f"preserve {i}".encode())
+        os.utime(path, (old, old))
+    before = {path: path.read_bytes() for path in paths}
+    previous = trigger.triggers
+    from vwmcp.client import BridgeAdmissionError
+    with pytest.raises(BridgeAdmissionError, match="legacy"):
+        bridge.run("23")
+    with pytest.raises(BridgeAdmissionError, match="legacy"):
+        bridge.housekeep()
+    with pytest.raises(BridgeAdmissionError, match="legacy"):
+        bridge.lib_ref("unwanted", "1")
+    assert trigger.triggers == previous
+    assert not bridge.libdir.exists()
+    assert set(jobs.iterdir()) | set(results.iterdir()) == set(paths[1:])
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+def test_circuit_does_not_retrigger_unclaimed_job(root, bridge_clock):
     calls = []
-
-    def before_prepare(job_id):
-        assert not (bridge.jobs / f"{job_id}.tmp").exists()
-        assert not (bridge.jobs / f"{job_id}.json").exists()
-        calls.append(job_id)
-
-    def before_publish(job_id):
-        assert job_id == calls[0]
-        assert json.loads((bridge.jobs / f"{job_id}.tmp").read_text())["id"] == job_id
-        assert not (bridge.jobs / f"{job_id}.json").exists()
-        calls.append(job_id)
-
-    result = bridge.run("23", before_prepare=before_prepare,
-                        before_publish=before_publish, retain_result=True)
-    job_id = result["id"]
-    assert result["value"] == 23
-    assert calls == [job_id, job_id]
-    assert json.loads((bridge.results / f"{job_id}.json").read_text()) == result
-
-
-def test_raising_publication_hook_never_exposes_queued_job(root):
-    fired = []
-    bridge = make_bridge(root, lambda: fired.append(True))
-
-    def refuse(job_id):
-        raise RuntimeError("stage reservation changed")
-
-    with pytest.raises(RuntimeError, match="reservation changed"):
-        bridge.run("23", before_publish=refuse, retain_result=True)
-    assert len(list(bridge.jobs.glob("*.tmp"))) == 1
-    assert list(bridge.jobs.glob("*.json")) == []
-    assert not fired
-
-
-def test_tracked_document_refusal_retains_never_ran_evidence(root, fake_vs):
-    bridge = make_bridge(root, FakeExecutor(root, fake_vs))
-    ids = []
-    with pytest.raises(WrongDocument):
-        bridge.run("23", document={"name": "Another.vwx"},
-                   before_prepare=ids.append, retain_result=True)
-    job_id, = ids
-    result = json.loads((bridge.results / f"{job_id}.json").read_text())
-    assert result["id"] == job_id and result["never_ran"] is True
+    bridge = Bridge(root, trigger=lambda: calls.append(True), claim_timeout=5, poll_interval=1)
+    with pytest.raises(BridgeTimeout) as error:
+        bridge.run("23", circuit=True)
+    assert error.value.never_ran and calls == [True]
+    assert len(list(bridge.jobs.glob("*.cancelled"))) == 1
 
 
 def test_job_carries_ttl_so_stale_jobs_never_run(root, fake_vs):
@@ -281,3 +280,38 @@ def test_non_mac_housekeeping_still_removes_old_temporaries(root, monkeypatch):
         (directory / "sample.tmp").touch()
     assert client.housekeep(now=time.time() + 7200) == 2
     assert list(client.jobs.iterdir()) == list(client.results.iterdir()) == []
+
+
+def test_circuit_rejects_invalid_result_object(root, fake_vs):
+    def trigger():
+        assert vwmcp_bridge.run_pending(root, vs_module=fake_vs) == 1
+        result = next((root / "results").glob("*.json"))
+        result.write_text('["invalid result"]')
+
+    bridge = make_bridge(root, trigger)
+    with pytest.raises(BridgeError, match="invalid envelope"):
+        bridge.run("'sent'", circuit=True)
+    assert not list((root / "results").iterdir())
+
+
+def test_circuit_admission_checks_locked_directory(root, monkeypatch):
+    from vwmcp import queue_guard
+    from vwmcp.client import BridgeAdmissionError
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    idle = queue_guard.require_idle
+
+    def replace_jobs(home, *, jobs_fd=None):
+        jobs = home / "jobs"
+        jobs.rename(home / "former-jobs")
+        jobs.mkdir()
+        idle(home, jobs_fd=jobs_fd)
+
+    def no_trigger():
+        pytest.fail("A mismatched queue was triggered")
+
+    monkeypatch.setattr(queue_guard, "require_idle", replace_jobs)
+    bridge = make_bridge(root, no_trigger)
+    with pytest.raises(BridgeAdmissionError, match="locked jobs directory has changed"):
+        bridge.run("no writes", circuit=True)
+    assert not list(bridge.jobs.iterdir())

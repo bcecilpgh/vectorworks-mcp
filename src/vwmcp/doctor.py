@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vwmcp import app, cc_state, config, install, queue_guard
-from vwmcp.client import DEFAULT_ROOT, is_protected_job_artifact
+from vwmcp.client import DEFAULT_ROOT
 
 STALE_RESULT_AGE = 60 * 60  # results nobody collected (server timed out / died)
 STALE_JOB_AGE = 10 * 60  # jobs far older than any server timeout
@@ -231,7 +231,7 @@ def _older_than(folder: Path, pattern: str, age: float, now: float, *, mac: bool
             info = path.lstat() if mac else path.stat()
             if mac and not stat.S_ISREG(info.st_mode):
                 continue
-            if now - info.st_mtime > age and not is_protected_job_artifact(path):
+            if now - info.st_mtime > age:
                 stale.append(path)
         except FileNotFoundError:
             continue
@@ -253,8 +253,7 @@ def _runtime(root: Path, now: float, fix: bool, *, mac: bool) -> Check:
         return Check("runtime", True, f"{root} clean")
     if fix:
         for path in stale:
-            if not is_protected_job_artifact(path):
-                path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         return Check("runtime", True, f"removed {counts}")
     return Check("runtime", True, f"{counts} in {root}", "Run Doctor repair after draining outstanding work.")
 

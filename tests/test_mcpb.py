@@ -1,7 +1,6 @@
 """Claude Desktop extension bundle (.mcpb): manifest and contents."""
 
 import json
-import os
 import subprocess
 import sys
 import tomllib
@@ -48,11 +47,11 @@ def test_manifest_lists_every_registered_tool_once():
         assert t["description"] and len(t["description"]) < 300
 
 
-def test_standalone_manifest_lists_connectcad():
-    env = os.environ.copy()
+def test_standalone_manifest_lists_connectcad(isolated_python):
+    _, env = isolated_python
     env.pop("VWMCP_TOOLS_OFF", None)
     output = subprocess.check_output(
-        [sys.executable, "-c", "import json, runpy, sys; "
+        [sys.executable, "-B", "-c", "import json, runpy, sys; "
          "builder = runpy.run_path(sys.argv[1]); print(json.dumps(builder['manifest']()))",
          str(ROOT / "scripts" / "build-mcpb.py")],
         env=env,
@@ -77,10 +76,12 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
     assert {"manifest.json", "pyproject.toml", "README.md", "LICENSE", "mcpb_main.py",
             "src/vwmcp/server.py", "src/vwmcp/vwlib.py", "src/vwmcp/menu/MCP Run Job.vsm",
             "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py",
-            "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_workflow.py",
-            "src/vwmcp/connectcad_native.py", "src/vwmcp/connectcad_native_job.py",
+            "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_workflow.py",
+            "src/vwmcp/cc_runtime.py", "src/vwmcp/cc_state.py", "src/vwmcp/cc_drawing.py", "src/vwmcp/queue_guard.py",
             "src/vwmcp/connectcad_trace.py", "skills/vectorworks-spotlight/SKILL.md",
             "skills/vectorworks-connectcad/SKILL.md"} <= names
+    assert not {"src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_native.py",
+                "src/vwmcp/connectcad_native_job.py"} & names
     assert not any(n.startswith(("tests/", "docs/", "scripts/", ".github/")) for n in names)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
     assert manifest["version"] == build_mcpb.project_version()

@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
+RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
 
 
 class QueueError(RuntimeError):
@@ -21,8 +21,7 @@ class JobsAbsent(QueueError):
     """An existing-only claimant has no jobs directory."""
 
 
-# Switch the remaining legacy producers together with removal of legacy staging.
-REQUIRE_CURRENT_HOME = False
+REQUIRE_CURRENT_HOME = True
 
 
 def on_mac():

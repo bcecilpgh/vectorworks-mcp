@@ -38,7 +38,7 @@ from pathlib import Path
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
+RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"
@@ -355,14 +355,14 @@ def _compiled_lib(lib):
     return code
 
 
-def _execute(code, vs_module, libs=()):
+def _execute(code, vs_module, libs=(), *, dispatch=None):
     """Run code after the helper libraries; return the value: the last
     expression unless the code assigns `result`."""
     missing = object()
     previous = getattr(sys, "_vwmcp_bridge_execution", missing)
     sys._vwmcp_bridge_execution = True
     try:
-        return _execute_code(code, vs_module, libs)
+        return _execute_code(code, vs_module, libs, dispatch)
     finally:
         if previous is missing:
             sys.__dict__.pop("_vwmcp_bridge_execution", None)
@@ -370,8 +370,10 @@ def _execute(code, vs_module, libs=()):
             sys._vwmcp_bridge_execution = previous
 
 
-def _execute_code(code, vs_module, libs):
+def _execute_code(code, vs_module, libs, dispatch):
     scope = {"vs": vs_module, "__name__": "__vwmcp__"}
+    if dispatch is not None:
+        scope["_cc_dispatch"] = dispatch
     for lib in libs:
         exec(_compiled_lib(lib), scope)
     tree = ast.parse(code, "<vwmcp job>", "exec")
@@ -439,7 +441,37 @@ def _wrong_document(vs_module, want):
         name or path, want_name or want_path)
 
 
-def _run_job(job, res, out, vs_module):
+class ConnectCADAdmissionError(RuntimeError):
+    """The checked runtime refused the request before doing any staging work."""
+
+
+def _dispatch_circuit(vs_module, root, version, api, runtime_id, expected_home, request):
+    recovery = "Repair the Vectorworks MCP plug-in installation and restart Vectorworks."
+    if (version != BRIDGE_VERSION or type(api) is not int or
+            api != globals().get("CIRCUIT_API") or runtime_id != RUNTIME_ID):
+        raise ConnectCADAdmissionError(recovery + " The running bridge capability differs.")
+    if expected_home != str(root):
+        raise ConnectCADAdmissionError("The submitted ConnectCAD home differs from the locked home.")
+    try:
+        guard = _mac_queue_guard()
+        if guard is None or not __package__:
+            raise RuntimeError("ConnectCAD requires a checked macOS plug-in installation.")
+        from . import cc_runtime
+
+        package = cc_runtime.require_runtime(sys.modules[__name__], runtime_id)
+        dispatch = cc_runtime.dispatch
+        if not callable(dispatch):
+            raise RuntimeError("The loaded ConnectCAD runtime lacks dispatch.")
+        if guard.setting(package / "vwmcp_home.txt", Path(DEFAULT_ROOT))[2] != root:
+            raise RuntimeError("The installed ConnectCAD home differs from the locked home.")
+        guard.require_current(root)
+        wrapped = _fresh_checked_vs(vs_module, package)
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ConnectCADAdmissionError(recovery + " " + str(exc)) from exc
+    return dispatch(wrapped, root, request, _wrong_document)
+
+
+def _run_job(job, res, out, vs_module, *, root=None):
     """Execute one loaded job into `res` (the checked vs, stdout captured)."""
     want = job.get("document")
     problem = _wrong_document(vs_module, want) if want else None
@@ -448,6 +480,11 @@ def _run_job(job, res, out, vs_module):
         res["never_ran"] = True
         return
     run_vs, proxy, saved_vs = vs_module, None, None
+    libs = job.get("libs") or ()
+    dispatch = None
+    if root is not None and job.get("check", True) is True and not job.get("allow_dialogs") and not libs:
+        def dispatch(version, api, runtime_id, expected_home, request):
+            return _dispatch_circuit(vs_module, root, version, api, runtime_id, expected_home, request)
     if job.get("check", True):
         try:
             tables = load_tables(vs_module)
@@ -460,7 +497,7 @@ def _run_job(job, res, out, vs_module):
         sys.modules["vs"] = proxy  # `import vs` inside the job gets the proxy too
     try:
         with contextlib.redirect_stdout(out):
-            value = _execute(job["code"], run_vs, job.get("libs") or ())
+            value = _execute(job["code"], run_vs, libs, dispatch=dispatch)
     finally:
         if proxy is not None:
             if saved_vs is None:
@@ -542,7 +579,7 @@ def _run_pending(root, vs_module, max_jobs, guard=None):
                 res["error"] = "job expired before Vectorworks picked it up"
                 res["never_ran"] = True
             else:
-                _run_job(job, res, out, vs_module)
+                _run_job(job, res, out, vs_module, root=Path(root))
         except BaseException as e:  # noqa: BLE001 - report everything, never crash VW
             res["error"] = "%s: %s" % (type(e).__name__, e)
             res["traceback"] = traceback.format_exc()

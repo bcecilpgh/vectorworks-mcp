@@ -4,7 +4,6 @@ every parameter needs a schema description; names follow vw_<verb>_<thing>)."""
 import asyncio
 import json
 import re
-import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
@@ -73,12 +72,13 @@ def test_connectcad_annotations_and_registration():
 
 
 @pytest.mark.parametrize("disabled", [False, True])
-def test_connectcad_stdio_tools_and_schema(tmp_path, disabled):
+def test_connectcad_stdio_tools_and_schema(tmp_path, isolated_python, disabled):
+    _, env = isolated_python
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "vwmcp.server"],
+        args=["-B", "-m", "vwmcp.server"],
         cwd=PROJECT_ROOT,
-        env={"VWMCP_HOME": str(tmp_path), "VWMCP_TOOLS_OFF": "connectcad" if disabled else ""},
+        env={**env, "VWMCP_HOME": str(tmp_path / "bridge"), "VWMCP_TOOLS_OFF": "connectcad" if disabled else ""},
     )
 
     async def check():
@@ -117,149 +117,19 @@ def test_connectcad_stdio_tools_and_schema(tmp_path, disabled):
             assert signal_schema["default"] == "???"
             assert "exactly match" in signal_schema["description"]
             action = tools["vw_connectcad_circuit_stage"].input_schema
-            assert set(action["required"]) == {"stage_id", "action"}
-            props = action["properties"]
-            assert props["action"]["enum"] == ["status", "authorize", "verify", "cleanup"]
-            assert props["attempt_id"]["default"] is None
-            assert props["picker_outcome"]["enum"] == ["unobserved", "cancelled_before_submit", "submitted"]
-            assert props["picker_outcome"]["default"] == "unobserved"
-            invalid = await client.call_tool("vw_connectcad_circuit_stage", {"stage_id": "test", "action": "undo"})
+            assert action["required"] == ["stage_id"]
+            assert set(action["properties"]) == {"stage_id", "action"}
+            assert action["properties"]["action"]["enum"] == ["status", "verify", "cleanup"]
+            assert action["properties"]["action"]["default"] == "status"
+            invalid = await client.call_tool("vw_connectcad_circuit_stage", {"stage_id": uuid4().hex, "action": "undo"})
             assert invalid.is_error
-
-    asyncio.run(check())
-    assert not list(tmp_path.iterdir())
-
-
-def test_connectcad_stdio_signal_validation_and_forwarding(tmp_path):
-    code = """
-from pathlib import Path
-from types import SimpleNamespace
-import sys
-from vwmcp.server import mcp
-from vwmcp.tools import connectcad
-from vwmcp import connectcad_workflow
-
-root = Path(sys.argv[1])
-def bridge():
-    (root / "bridge-opened").touch()
-    return SimpleNamespace(root=root)
-def stage(bridge, store, document_path, pair, signal="???"):
-    return {"document_path": document_path, "pair": pair, "signal": signal}
-connectcad.get_bridge = bridge
-connectcad.sys = SimpleNamespace(platform="darwin")
-connectcad_workflow.stage_circuit = stage
-mcp.run("stdio")
-"""
-    arguments = {
-        "document_path": str(tmp_path / "Drawing.vwx"),
-        "source_device_uuid": "source", "source_socket_uuid": "out",
-        "destination_device_uuid": "destination", "destination_socket_uuid": "in",
-    }
-    params = StdioServerParameters(
-        command=sys.executable, args=["-c", code, str(tmp_path)], cwd=PROJECT_ROOT,
-        env={"VWMCP_HOME": str(tmp_path), "VWMCP_TOOLS_OFF": ""},
-    )
-
-    async def check():
-        async with stdio_client(params) as (read, write), ClientSession(read, write, read_timeout_seconds=10) as client:
-            await client.initialize()
-            listed = (await client.list_tools()).tools
-            assert CONNECTCAD_TOOLS <= {tool.name for tool in listed}
-            for signal in ("LAN", "line", None, "", 123, ["LINE"], "SDI"):
-                invalid = await client.call_tool("vw_stage_connectcad_circuit", {**arguments, "signal": signal})
-                assert invalid.is_error
-                message = invalid.content[0].text
-                assert "validation error" in message
-                assert "\nsignal\n" in message
-                assert "type=literal_error" in message
-                assert "Input should be '???', 'HDMI' or 'LINE'" in message
-                assert not list(tmp_path.iterdir()), "invalid signal must not open the bridge or create a worksheet"
-            for explicit in ({}, {"signal": "???"}, {"signal": "HDMI"}, {"signal": "LINE"}):
-                result = await client.call_tool("vw_stage_connectcad_circuit", {**arguments, **explicit})
-                assert not result.is_error
-                assert json.loads(result.content[0].text) == {
-                    "document_path": arguments["document_path"],
-                    "pair": {"source": {"device_uuid": "source", "socket_uuid": "out"},
-                             "destination": {"device_uuid": "destination", "socket_uuid": "in"}},
-                    "signal": explicit.get("signal", "???"),
-                }
-
-    asyncio.run(check())
-    assert {path.name for path in tmp_path.iterdir()} == {"bridge-opened"}
-
-
-@pytest.mark.parametrize("invalid_signal", ["LAN", "line", None, "", 123, ["LINE"], "SDI"])
-def test_connectcad_stdio_malformed_persisted_signal_is_descriptive_and_unchanged(tmp_path, invalid_signal):
-    from vwmcp.connectcad_stage import StageStore
-
-    drawing = tmp_path / "Drawing.vwx"
-    drawing.touch()
-    root = tmp_path / "bridge"
-    store = StageStore(root)
-    pair = {end: {key: str(uuid4()) for key in ("device_uuid", "socket_uuid")}
-            for end in ("source", "destination")}
-    stage = store.reserve_stage(
-        {"path": str(drawing.resolve()), "name": drawing.name}, pair,
-        {"stage_id": uuid4().hex, "operation_id": uuid4().hex, "verb": "stage", "signal": "HDMI"},
-    )["stage"]
-    with sqlite3.connect(store.database) as db:
-        payload = json.loads(db.execute("SELECT payload FROM stages").fetchone()[0])
-        payload["signal"] = invalid_signal
-        db.execute("UPDATE stages SET payload=?", (json.dumps(payload),))
-    with sqlite3.connect(store.database) as db:
-        original = db.execute("SELECT * FROM stages").fetchall()
-
-    code = """
-from pathlib import Path
-from types import SimpleNamespace
-import sys
-from vwmcp.server import mcp
-from vwmcp.tools import connectcad
-from vwmcp import calls
-
-root = Path(sys.argv[1])
-def unexpected(*args, **kwargs):
-    (root / "unexpected-live-call").touch()
-    raise AssertionError("malformed stored signal reached live bridge work")
-class Bridge:
-    def __init__(self):
-        self.root = root
-    def __getattr__(self, name):
-        return unexpected(name)
-connectcad.get_bridge = Bridge
-connectcad.sys = SimpleNamespace(platform="darwin")
-calls.call_result = unexpected
-mcp.run("stdio")
-"""
-    params = StdioServerParameters(
-        command=sys.executable, args=["-c", code, str(root)], cwd=PROJECT_ROOT,
-        env={"VWMCP_HOME": str(root), "VWMCP_TOOLS_OFF": ""},
-    )
-
-    async def check():
-        async with stdio_client(params) as (read, write), ClientSession(read, write, read_timeout_seconds=10) as client:
-            await client.initialize()
-            listed = (await client.list_tools()).tools
-            assert CONNECTCAD_TOOLS <= {tool.name for tool in listed}
-            requests = [("vw_stage_connectcad_circuit", {
-                "document_path": str(drawing), "signal": "HDMI",
-                **{f"{end}_{key}": value for end, ids in pair.items() for key, value in ids.items()},
-            })]
-            requests.extend(("vw_connectcad_circuit_stage", {"stage_id": stage["stage_id"], "action": action})
-                            for action in ("status", "authorize", "verify", "cleanup"))
-            for tool, arguments in requests:
-                result = await client.call_tool(tool, arguments)
-                assert result.is_error
-                assert "Unsupported ConnectCAD stage signal; expected ???, HDMI or LINE" in result.content[0].text
-                assert not (root / "unexpected-live-call").exists()
-                with sqlite3.connect(store.database) as db:
-                    assert db.execute("SELECT * FROM stages").fetchall() == original
 
     asyncio.run(check())
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
-def test_connectcad_stdio_unsupported_host_without_fcntl(tmp_path, platform):
+def test_connectcad_stdio_unsupported_host_without_fcntl(tmp_path, isolated_python, platform):
+    _, env = isolated_python
     # Restrict the simulated missing module to application imports. On a POSIX
     # test host the stdio transport itself may need fcntl to set up its streams.
     code = """
@@ -292,9 +162,9 @@ mcp.run("stdio")
 """
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-c", code, platform],
+        args=["-B", "-c", code, platform],
         cwd=PROJECT_ROOT,
-        env={"VWMCP_HOME": str(tmp_path), "VWMCP_TOOLS_OFF": ""},
+        env={**env, "VWMCP_HOME": str(tmp_path / "bridge"), "VWMCP_TOOLS_OFF": ""},
     )
 
     async def check():
@@ -325,4 +195,34 @@ mcp.run("stdio")
                 assert "require macOS" in result.content[0].text
 
     asyncio.run(check())
-    assert not list(tmp_path.iterdir())
+    assert not (tmp_path / "bridge").exists()
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_obsolete_keys(tmp_path, isolated_python, disabled):
+    from test_connectcad_workflow import _ACTION, _STAGE, stdio
+
+    home = tmp_path / "obsoleted"
+    drawing = tmp_path / "Drawing.vwx"
+    drawing.touch()
+    valid = {"document_path": str(drawing),
+             **{f"{end}_{key}_uuid": str(uuid4()) for end in ("source", "destination")
+                for key in ("device", "socket")}}
+    sid = uuid4().hex
+
+    async def scenario():
+        async with stdio(isolated_python, home, disabled=disabled) as client:
+            ordinary = await client.call_tool("vw_exec_python", {
+                "code": "72", "modifies_document": False, "attempt_id": None})
+            assert not ordinary.is_error
+            assert json.loads(ordinary.content[0].text)["value"] == 72
+            for name, args in ((_STAGE, valid), (_ACTION, {"stage_id": sid})):
+                for field, value in (("attempt_id", None), ("picker_outcome", None), ("action", "authorize")):
+                    stale = await client.call_tool(name, {**args, field: value})
+                    assert stale.is_error, stale.content
+                    obsolete = "action=authorize" if field == "action" else field
+                    wanted = f"Unknown tool: {name}" if disabled else f"Obsolete ConnectCAD arguments: {obsolete}."
+                    assert wanted in stale.content[0].text
+                    assert not list((home / "jobs").glob("*"))
+
+    asyncio.run(scenario())

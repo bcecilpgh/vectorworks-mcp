@@ -25,7 +25,7 @@ from vwmcp.journal import Journal
 DOCUMENT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("vwmcp_document", default=None)
 
 EXPECTED_BRIDGE_VERSION = "0.3.0"
-EXPECTED_RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
+EXPECTED_RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
 # Vectorworks major versions this release was tested against (31 = 2026).
 TESTED_VW_MAJORS = {31: "2026", 32: "2027"}  # 2027: 32.1.1, live 2026-11-19 (vs-notes)
 
@@ -45,14 +45,12 @@ via the "MCP Run Job" menu command.
   one journaled edit use vw_revert_last. For a ConnectCAD worksheet use
   vw_connectcad_circuit_stage with action="cleanup". Cleanup removes the
   owned worksheet and leaves the circuit in the drawing.
-- For authorized ConnectCAD stages, open picker_script in Tools > Plug-ins >
-  Run Script. Keep exclusive control of Vectorworks and keep bridge jobs
-  idle until the picker closes. Follow the complete pre-OK checklist in
-  vw_connectcad_circuit_stage, including obtaining the expected launch ID
-  and authorized revision before opening the picker. Cancel if the complete
-  comparison cannot be performed or if any check fails. After the picker
-  closes, report the observed outcome with the retained attempt ID to
-  action="verify".
+- Check a ConnectCAD result's status before proceeding. When ready, open
+  picker_script through Tools > Plug-ins > Run Script. Confirm the exact
+  worksheet name and cancel on mismatch. Keep control of Vectorworks and
+  leave bridge jobs idle through picker dismissal. Then verify the drawing
+  by stage_id, even after a reported Cancel. Preserve any verified Circuit
+  and tell the user if it was found after they reported Cancel.
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-
   compatible. Use vw_vs_lookup to find vs.* functions and signatures.
@@ -64,7 +62,20 @@ via the "MCP Run Job" menu command.
 
 log = logging.getLogger(__name__)
 
-mcp = MCPServer("vectorworks", instructions=INSTRUCTIONS)
+class VectorworksServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if (name in ("vw_stage_connectcad_circuit", "vw_connectcad_circuit_stage")
+                and self._tool_manager.get_tool(name) is not None):
+            obsolete = sorted({"attempt_id", "picker_outcome"} & arguments.keys())
+            if arguments.get("action") == "authorize":
+                obsolete.append("action=authorize")
+            if obsolete:
+                raise ToolError("Obsolete ConnectCAD arguments: " + ", ".join(obsolete)
+                                + ". Use status, verify or cleanup with stage_id.")
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = VectorworksServer("vectorworks", instructions=INSTRUCTIONS)
 
 
 @functools.cache

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import cc_drawing as drawing, cc_state as state, queue_guard
 
-RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
+RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
@@ -137,6 +137,8 @@ def _problem(status, error, record=None):
     result = {"status": status, "error": error}
     if record is not None:
         result.update(_known(record))
+        if status in ("stage_busy", "refused"):
+            result["phase"] = record["phase"]
         if record["circuit_uuid"] is not None:
             result["historical_circuit_uuid"] = record["circuit_uuid"]
     return result

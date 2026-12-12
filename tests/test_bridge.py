@@ -388,3 +388,18 @@ def test_execution_marker(fake_vs, monkeypatch, where, previous):
         assert getattr(sys, key) is original
     else:
         assert not hasattr(sys, key)
+
+
+def test_explicit_top_level_dispatch_requires_installed_package(root, fake_vs, tmp_path, monkeypatch):
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    setting = tmp_path / "vwmcp_home.txt"
+    setting.write_text(str(root) + "\n")
+    monkeypatch.setattr(bridge, "HOME_FILE", str(setting))
+    code = f"_cc_dispatch({bridge.BRIDGE_VERSION!r}, {bridge.CIRCUIT_API}, {bridge.RUNTIME_ID!r}, {str(root)!r}, {{}})"
+    write_job(root, "explicit", code)
+    assert bridge.run_pending(root=root, vs_module=fake_vs) == 1
+    result = read_result(root, "explicit")
+    assert result["ok"] is False and "checked macOS plug-in installation" in result["error"]
+    assert not (root / "connectcad-live").exists() and fake_vs.calls == []

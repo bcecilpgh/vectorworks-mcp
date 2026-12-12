@@ -100,7 +100,6 @@ def test_lock_both_orders(guard, root, fake_vs, monkeypatch):
 @pytest.mark.parametrize("site", ["run", "housekeep", "lib", "documents", "menu", "trigger"])
 @pytest.mark.parametrize("cut", ["before", "inside"])
 def test_legacy_guard_checks_before_and_inside(guard, root, fake_vs, monkeypatch, site, cut):
-    monkeypatch.setattr(guard, "REQUIRE_CURRENT_HOME", True)
     root.mkdir()
     legacy = root / "connectcad-stages"
     created = []
@@ -209,8 +208,8 @@ def test_circuit_admission_through_timeout_and_settlement(guard, root, fake_vs, 
 
     monkeypatch.setattr(os, "replace", count_publication)
 
-    def pause_after_idle(home):
-        real_idle(home)
+    def pause_after_idle(home, *, jobs_fd=None):
+        real_idle(home, jobs_fd=jobs_fd)
         if threading.current_thread().name == "admit-A":
             admitted.set()
             assert publish.wait(5)

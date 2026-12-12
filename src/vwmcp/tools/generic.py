@@ -772,7 +772,7 @@ def vw_revert_last(
     objects); such an entry blocks stepping further back. Use this instead of
     Cmd-Z, which merges consecutive scripted edits. To remove an owned
     ConnectCAD worksheet, call vw_connectcad_circuit_stage with
-    action="cleanup". That workflow uses its own stage receipts.
+    action="cleanup". The owned worksheet is removed separately from the journal.
     Returns {reverted_tool,
     ...what was restored or deleted, note?}."""
     app.require_document(document)

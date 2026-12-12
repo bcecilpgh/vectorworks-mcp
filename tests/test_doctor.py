@@ -99,29 +99,20 @@ def test_runtime_stale_files_reported_and_fixed(tmp_path):
     assert not stale.exists() and fresh.exists() and not job.exists()
 
 
-def test_runtime_cleanup_preserves_exact_tracked_job_evidence(tmp_path, monkeypatch):
-    from vwmcp import queue_guard
-    from vwmcp.client import Bridge
-
-    monkeypatch.setattr(queue_guard, "on_mac", lambda: False)
-    root = tmp_path / "vwmcp"
-    job_id = "00000000000000000001-1-000000"
-    marker = root / "connectcad-stages" / "protected_jobs" / job_id
-    marker.parent.mkdir(parents=True)
-    marker.write_text("{}")
-    names = [f"jobs/{job_id}.json", f"jobs/{job_id}.tmp", f"jobs/{job_id}.cancelled",
-             f"results/{job_id}.json", f"results/{job_id}.json.tmp"]
-    ordinary = ["jobs/ordinary.json", "results/ordinary.json", "results/ordinary.json.tmp"]
-    now = time.time()
-    for path in names + ordinary:
-        file = root / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text("{}")
-        os.utime(file, (now - 7200, now - 7200))
-    Bridge(root, trigger=lambda: None).housekeep(now=now)
-    doctor.check_runtime(root, now, fix=True, platform="win32")
-    assert all((root / name).exists() for name in names)
-    assert not any((root / name).exists() for name in ordinary)
+def test_doctor_legacy_home_preserves_offline_evidence(tmp_path):
+    home = setup_home(tmp_path, bridge_version=app.EXPECTED_BRIDGE_VERSION)
+    root = home / ".vwmcp"
+    marker = root / "connectcad-stages" / "protected_jobs" / "stranded"
+    artifact = root / "results" / "ambient.json"
+    for path, data in ((marker, b"stranded"), (artifact, b"ambient")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        os.utime(path, (100, 100))
+    before = {path: path.read_bytes() for path in (marker, artifact)}
+    checks = run(home, root, fix=True)
+    assert checks["repair"].ok is False and "legacy" in checks["repair"].detail
+    assert checks["runtime"].ok is False and "legacy" in checks["runtime"].detail
+    assert {path: path.read_bytes() for path in before} == before
 
 
 def test_log_summary(tmp_path):
