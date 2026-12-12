@@ -145,13 +145,20 @@ def test_error_count_stays_on_label_after_later_success(root, fake_vs, monkeypat
 def test_windows_listener_and_direct_imports_without_fcntl(root):
     import subprocess
     import sys
+    from pathlib import Path
 
+    project = Path(__file__).resolve().parents[1]
     program = """
 import importlib.abc
 import json
 import sys
 import types
 from pathlib import Path
+
+project, root = map(Path, sys.argv[1:])
+source = project / "src"
+plugin = project / "vw-plugin" / "vwmcp"
+sys.path[:0] = [str(source), str(plugin)]
 
 # Load MCP dependencies on this interpreter’s real platform before simulating Windows.
 from mcp.server import mcpserver
@@ -171,7 +178,10 @@ sys.meta_path.insert(0, block)
 from vwmcp import cc_state, doctor, install, server
 import vwmcp_bridge as bridge
 
-root = Path(sys.argv[1])
+for module in (cc_state, doctor, install, server):
+    assert Path(module.__file__).resolve() == source.joinpath(*module.__name__.split(".")).with_suffix(".py")
+assert Path(bridge.__file__).resolve() == plugin / "vwmcp_bridge.py"
+
 (root / "jobs").mkdir(parents=True)
 (root / "jobs" / "job.json").write_text(json.dumps({"id": "job", "code": "6 * 7"}))
 vs = types.ModuleType("vs")
@@ -188,6 +198,6 @@ assert bridge.listen(root, vs_module=vs) == 1
 assert json.loads((root / "results" / "job.json").read_text())["value"] == 42
 assert not block.attempts
 """
-    result = subprocess.run([sys.executable, "-c", program, str(root)], capture_output=True,
-                            text=True, timeout=10, check=False)
+    result = subprocess.run([sys.executable, "-c", program, str(project), str(root)],
+                            capture_output=True, text=True, timeout=10, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

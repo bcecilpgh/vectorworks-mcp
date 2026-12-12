@@ -122,7 +122,8 @@ def _validate(record, sid):
     _shape(document, {"name", "path"}, "document")
     name = document["name"]
     _require(_text(name) and "/" not in name and name not in (".", ".."), "Invalid document name")
-    _path(document["path"])
+    path = _path(document["path"])
+    _require(path.name == name, "Document name does not match the saved path basename")
     _require(_text(record["layer"]) and valid_uuid(record["layer_uuid"]), "Invalid layer pin")
     source, destination = record["source"], record["destination"]
     for end in (source, destination):

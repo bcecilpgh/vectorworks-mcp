@@ -180,6 +180,33 @@ def test_agreeing_malformed_worksheet_identity_is_never_settled(sample, value):
             assert json.loads(stored.read_text()) == bad
 
 
+@pytest.mark.parametrize("operation", ["write", "snapshot", "records", "retire"])
+def test_document_basename_must_match(sample, operation):
+    home, record = sample
+    other_name = dict(record["document"], name="Other.vwx")
+    with state.locked(home) as root:
+        if operation == "write":
+            with pytest.raises(state.StateError, match="basename"):
+                state.save(root, dict(record, document=other_name))
+            assert state.records(root) == []
+            return
+
+        owned = put_preparing(root, record)
+        cleaning = dict(owned, phase="cleaning")
+        state.save(root, cleaning)
+        stored = root / SID / "stage.json"
+        malformed = json.dumps(dict(cleaning, document=other_name)).encode()
+        stored.write_bytes(malformed)
+        calls = {
+            "snapshot": lambda: state.snapshot(home, SID),
+            "records": lambda: state.records(root),
+            "retire": lambda: state.retire(root, SID),
+        }
+        with pytest.raises(state.StateError, match="basename"):
+            calls[operation]()
+        assert stored.read_bytes() == malformed
+
+
 def test_saved_path_canonical_on_creation(sample):
     home, record = sample
     source = Path(record["document"]["path"])
@@ -463,10 +490,14 @@ def test_script_binding(sample, alter, monkeypatch):
 _CHILD = """
 import json, os, sys
 from pathlib import Path
+
+project, home, operation, inode, circuit = sys.argv[1:]
+source = Path(project) / "src"
+home, inode = Path(home), int(inode)
+sys.path.insert(0, str(source))
 from vwmcp import cc_state as state
 
-home, operation, inode = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-assert Path(state.__file__).resolve().is_relative_to(Path(os.environ["CC_SOURCE"]) / "src")
+assert Path(state.__file__).resolve() == source / "vwmcp" / "cc_state.py"
 real_sync = os.fsync
 real_replace = os.replace
 if operation in {"persistent", "transient"}:
@@ -491,7 +522,7 @@ try:
     with state.locked(home) as root:
         found = state.records(root)
         if operation in {"before", "after"}:
-            state.save(root, dict(found[0], phase="verified", circuit_uuid=sys.argv[4]))
+            state.save(root, dict(found[0], phase="verified", circuit_uuid=circuit))
             raise AssertionError("missed replacement cut")
         actions.extend(record["phase"] for record in found)
 except state.StateBusy:
@@ -508,8 +539,9 @@ else:
 
 
 def child(home, operation, inode=0, expected_code=0):
+    project = Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(home), operation, str(inode), UUIDS[8]],
+        [sys.executable, "-c", _CHILD, str(project), str(home), operation, str(inode), UUIDS[8]],
         capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == expected_code, (result.stdout, result.stderr)
@@ -679,9 +711,10 @@ def test_root_parent_sync_recovery(sample, monkeypatch):
                 pytest.fail("admitted after failed parent sync")
     root = home / "connectcad-live"
     assert root.is_dir()
+    root_inode = root.stat().st_ino
     assert child(home, "persistent", inode) == ["injected sync", []]
     assert child(home, "normal") == [None, []]
-    assert (home / "connectcad-live").stat().st_ino == root.stat().st_ino
+    assert root.stat().st_ino == root_inode
 
 
 @pytest.mark.parametrize("failure", [None, "picker.py", "picker sync", "stage.json",
