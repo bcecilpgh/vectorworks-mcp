@@ -126,6 +126,33 @@ def test_context_refusals(fixture, monkeypatch, damage):
         drawing.context(vs, record["document"], record)
 
 
+def test_requested_drawing_title(fixture):
+    vs, record, _, _ = fixture
+    with pytest.raises(drawing.Unreadable, match="name differs"):
+        drawing.context(vs, dict(record["document"], name="Other.vwx"))
+
+
+def test_reported_path_must_be_file(fixture, tmp_path):
+    vs, _, _, _ = fixture
+    reported = tmp_path / "second" / vs.name
+    (reported / vs.name).mkdir(parents=True)
+    vs.reported_path = str(reported)
+    with pytest.raises(drawing.Unreadable, match="saved drawing path"):
+        drawing.context(vs, {"name": vs.name, "path": str(reported / vs.name)})
+
+
+def test_resolved_path_has_pinned_basename(fixture, tmp_path):
+    vs, record, _, _ = fixture
+    link = tmp_path / "other" / vs.name
+    link.parent.mkdir()
+    target = tmp_path / "Other.vwx"
+    target.touch()
+    link.symlink_to(target)
+    vs.reported_path = str(link)
+    with pytest.raises(drawing.Unreadable, match="resolved drawing path"):
+        drawing.context(vs, dict(record["document"], path=str(link)))
+
+
 @pytest.mark.parametrize("damage", ["nil-first-layer", "before-active", "after-active", "layer-repeat",
                                     "reference", "indeterminate-reference", "invalid-layer", "active-absent",
                                     "invalid-count", "empty-walk", "invalid-object", "pio-record", "pio-name",
@@ -387,13 +414,16 @@ def test_cell_edits(fixture, surface, row, col):
         drawing.matrix(vs, record)
 
 
-@pytest.mark.parametrize("damage,error", [("width", "Mismatch"), ("database", "Mismatch"),
+@pytest.mark.parametrize("damage,error", [("width", "Mismatch"), ("negative-dimensions", "Unreadable"),
+                                          ("database", "Mismatch"),
                                           ("database-indeterminate", "Unreadable"),
                                           ("unreadable", "Unreadable"), ("dimensions", "Unreadable")])
 def test_matrix_shape(fixture, damage, error):
     vs, record, _, _ = fixture
     if damage == "width":
         vs.dimensions = (4, 23)
+    elif damage == "negative-dimensions":
+        vs.dimensions = (4, -1)
     elif damage == "database":
         vs.database_rows[3] = True
     elif damage == "database-indeterminate":
@@ -417,6 +447,7 @@ def test_literal(fixture, bad):
 @pytest.mark.parametrize("damage,error", [("no-uuid", "Unreadable"), ("only-name", "Mismatch"),
                                           ("only-uuid", "Mismatch"), ("type", "Mismatch"),
                                           ("name", "Mismatch"), ("uuid", "Mismatch"),
+                                          ("unreadable-uuid", "Unreadable"),
                                           ("different-handles", "Mismatch"), ("bad-handle", "Unreadable")])
 def test_owned_refusals(fixture, damage, error):
     vs, record, _, (_, _, _, _, _, ws) = fixture
@@ -431,8 +462,9 @@ def test_owned_refusals(fixture, damage, error):
     elif damage == "name":
         vs.objects[ws]["name"] = "Other"
     elif damage == "uuid":
-        vs.identify(vs.obj(18, expanded=False))
         vs.objects[ws]["uuid"] = "aabbccdd-0000-4000-8000-999999999999"
+    elif damage == "unreadable-uuid":
+        vs.objects[ws]["uuid"] = None
     elif damage == "different-handles":
         vs.name_lookup[record["worksheet_name"]] = vs.obj(18, record["worksheet_name"], expanded=False)
     elif damage == "bad-handle":
@@ -509,6 +541,7 @@ def test_delta_added_field(fixture, field):
     ("lost-original", "drift"), ("extra-addition", "drift"), ("other-layer", "drift"),
     ("layerless-addition", "unresolved"), ("disconnected-shape", "drift"), ("added-unreadable", "unresolved"),
     ("pair-changed", "drift"), ("socket-changed", "drift"), ("type-changed", "drift"),
+    ("selected-device-missing", "drift"),
     ("pair-unreadable", "unresolved"), ("no-add-unreadable", "unresolved"),
     ("no-add-matrix-edit", "drift"), ("missing-verified", "drift"), ("interrupted-no-add", "unresolved"),
     ("interrupted-edited-sheet", "unresolved"), ("interrupted-add", "verified"),
@@ -535,6 +568,8 @@ def test_delta_controls(fixture, case, phase):
         vs.fields(out)["name"] = "Changed"
     elif case == "type-changed":
         vs.fields(src)["type"] = "Generic"
+    elif case == "selected-device-missing":
+        del vs.uuid_lookup[vs.GetObjectUuid(src)]
     elif case == "pair-unreadable":
         vs.fields(out)["signal"] = None
     elif case == "no-add-unreadable":
