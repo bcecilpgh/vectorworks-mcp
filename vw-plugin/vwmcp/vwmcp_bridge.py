@@ -38,7 +38,7 @@ from pathlib import Path
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
+RUNTIME_ID = "fe8f76a146fd7a2e1138184841ef0ed5e848d2310c469218c2b86405ae96d150"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"

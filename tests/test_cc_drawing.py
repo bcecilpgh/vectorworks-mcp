@@ -23,7 +23,6 @@ ATTACHED_FIELDS = dict(Number="MCP-003", Signal="LINE", Src_Dev_Name="VDA2", Src
 @pytest.fixture
 def fixture(fake_cc_vs, monkeypatch):
     monkeypatch.setattr(drawing, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(drawing, "_profile_member_count", lambda vs, group: vs.NumObj(group))
     vs = fake_cc_vs
     src, out = vs.device("VDA2", "OUT 1", "OUT", device_type="VideoDA")
     dst, inp = vs.device("VDA1", "IN", "IN")
@@ -278,12 +277,11 @@ def test_lookup_domain(fixture):
 
 @pytest.mark.parametrize("damage,error", [
     ("hidden-profile-duplicate", "Unreadable"), ("profile-cycle", "Unreadable"),
-    ("profile-invalid-handle", "Unreadable"), ("profile-invalid-count", "Unreadable"),
-    ("profile-inflated-count", "Unreadable"), ("unknown-plugin", "Unreadable"),
+    ("profile-invalid-handle", "Unreadable"), ("unknown-plugin", "Unreadable"),
     ("unrelated-signature", "Unreadable"), ("name-missing", "Unreadable"),
     ("name-unreadable", "Unreadable"), ("signal-missing", "Unreadable"),
     ("socket-uuid-zero", "Unreadable"), ("profile-owner-duplicate", "Mismatch"),
-    ("device-unreachable", "Unreadable"), ("socket-unreachable", "Unreadable"),
+    ("device-unreachable", "Unreadable"), ("socket-missing", "Mismatch"),
     ("socket-other-owner", "Mismatch"), ("device-roundtrip", "Unreadable"),
     ("wrong-parent", "Mismatch"), ("wrong-layer", "Mismatch"), ("subtype", "Mismatch"),
     ("direction", "Mismatch"), ("destination-direction", "Mismatch"), ("signal", "Mismatch"),
@@ -297,18 +295,26 @@ def test_lookup_refusals(fixture, damage, error):
         vs.socket(group, " out 1 ", "OUT", "LINE")
         vs.member_next[out] = 0
     elif damage == "profile-cycle":
-        shape = vs.obj(11, parent=group, expanded=False)
-        vs.profile_members[group].append(shape)
-        next_handles = iter([shape, shape, 0, 0])
-        vs.profile_counts[group] = 3
-        vs.NextObj = lambda h: next(next_handles)
+        shape = vs.profile_members[group][1]
+        reads = iter((shape, vs.NextObj(shape)))
+        next_obj, enumerate_members = vs.NextObj, vs.ForEachObjectInList
+
+        def next_with_repeat(member):
+            return next(reads) if member == shape else next_obj(member)
+
+        def shallow_with_repeat(collect, options, traversal, first):
+            def collect_with_repeat(member):
+                if member == shape:
+                    collect(member)
+                return collect(member)
+
+            enumerate_members(collect_with_repeat, options, traversal, first)
+
+        vs.NextObj = next_with_repeat
+        vs.ForEachObjectInList = shallow_with_repeat
     elif damage == "profile-invalid-handle":
         invalid = vs.obj(0, parent=group, expanded=False)
         vs.profile_members[group].append(invalid)
-    elif damage == "profile-invalid-count":
-        vs.profile_counts[group] = True
-    elif damage == "profile-inflated-count":
-        vs.profile_counts[group] = 2
     elif damage == "unknown-plugin":
         vs.obj(86, "Device-Something", {})
     elif damage == "unrelated-signature":
@@ -322,13 +328,14 @@ def test_lookup_refusals(fixture, damage, error):
     elif damage == "socket-uuid-zero":
         vs.objects[out]["uuid"] = "00000000-0000-0000-0000-000000000000"
     elif damage == "profile-owner-duplicate":
-        vs.profile_members[vs.profile(dst)] = [inp, out]
+        vs.objects[dst]["profile"] = group
     elif damage == "device-unreachable":
         vs.expanded.remove(src)
-    elif damage == "socket-unreachable":
-        vs.expanded.remove(out)
+    elif damage == "socket-missing":
+        del vs.uuid_lookup[ids["source"]["socket_uuid"]]
+        vs.profile_members[group].remove(out)
     elif damage == "socket-other-owner":
-        vs.profile_members[group] = []
+        vs.profile_members[group].remove(out)
         destination_group = vs.profile(dst)
         vs.profile_members[destination_group].append(out)
         vs.objects[out]["parent"] = destination_group
@@ -356,14 +363,186 @@ def test_lookup_refusals(fixture, damage, error):
         drawing.pair(vs, drawing.scan(vs), ids, "LINE")
 
 
-def test_unqualified_profile_count(fake_cc_vs):
-    vs = fake_cc_vs
-    src, out = vs.device("From", "Output", "OUT")
-    dst, inp = vs.device("To", "Input", "IN")
-    ids = {end: {"device_uuid": vs.GetObjectUuid(device), "socket_uuid": vs.GetObjectUuid(socket)}
-           for end, device, socket in (("source", src, out), ("destination", dst, inp))}
-    with pytest.raises(drawing.Unreadable, match="profile.*qualified"):
+def test_model_socket_identity(fixture):
+    vs, record, ids, (src, out, dst, inp, _, _) = fixture
+    for device, model in ((src, out), (dst, inp)):
+        generated = vs.generated_sockets[model]
+        assert vs.GetParent(generated) == device and vs.GetParent(model) == vs.profile(device)
+        assert generated in vs.expanded and model not in vs.expanded
+        assert vs.fields(generated) == vs.fields(model)
+        assert vs.GetObjectUuid(generated) != vs.GetObjectUuid(model)
+    scope = drawing.scan(vs)
+    assert drawing.pair(vs, scope, ids, "LINE") == {side: record[side] for side in ids}
+
+    generated = vs.generated_sockets[out]
+    vs.expanded.remove(generated)
+    del vs.uuid_lookup[vs.GetObjectUuid(generated)]
+    replacement = vs.obj(86, "Socket", vs.fields(out).copy(), layer=vs.active, parent=src)
+    assert vs.identify(replacement) != vs.GetObjectUuid(generated)
+    assert drawing.pair(vs, drawing.scan(vs), ids, "LINE") == {side: record[side] for side in ids}
+
+
+def test_generated_socket_is_not_a_model_socket(fixture):
+    vs, record, ids, (_, out, _, _, _, _) = fixture
+    generated = vs.generated_sockets[out]
+    ids["source"]["socket_uuid"] = vs.GetObjectUuid(generated)
+    record["source"]["socket_uuid"] = ids["source"]["socket_uuid"]
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Mismatch, match="exactly one Device profile owner"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "drift"
+
+
+def test_missing_profile_is_distinct_from_unreadable_members(fixture, monkeypatch):
+    vs, record, ids, (src, _, _, _, _, _) = fixture
+    group = vs.objects[src].pop("profile")
+    scope = drawing.scan(vs)
+    assert drawing.delta(vs, record, scope)[0] == "drift"
+
+    vs.objects[src]["profile"] = group
+    vs.profile_members[group].clear()
+    list_starts = []
+    def capture_start(collect, options, traversal, first):
+        list_starts.append(first)
+
+    monkeypatch.setattr(vs, "ForEachObjectInList", capture_start)
+    with pytest.raises(drawing.Unreadable, match="first member"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
+    assert list_starts == []
+
+
+@pytest.mark.parametrize("changed", ["nil", "different", "invalid", "reparented"])
+def test_changed_profile_start_refuses_before_list_api(fixture, monkeypatch, changed):
+    vs, _, ids, (src, out, _, _, _, _) = fixture
+    group = vs.profile(src)
+    members = vs.profile_members[group]
+    first = members[0]
+    calls, list_starts = [], []
+
+    def first_member(handle):
+        assert handle == group
+        calls.append(handle)
+        if len(calls) == 1:
+            return first
+        if changed == "invalid":
+            vs.objects[first]["kind"] = 0
+        elif changed == "reparented":
+            vs.objects[first]["parent"] = vs.active
+        return {"nil": 0, "different": out, "invalid": first, "reparented": first}[changed]
+
+    def shallow(collect, options, traversal, first):
+        list_starts.append(first)
+        for member in members:
+            collect(member)
+
+    monkeypatch.setattr(vs, "FInGroup", first_member)
+    monkeypatch.setattr(vs, "ForEachObjectInList", shallow)
+    with pytest.raises(drawing.Unreadable):
         drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+    assert calls == [group, group]
+    assert list_starts == []
+
+
+@pytest.mark.parametrize("change", ["empty", "truncated", "extra", "substituted", "reordered", "repeated", "raised"])
+def test_shallow_profile_disagreement(fixture, monkeypatch, change):
+    vs, record, ids, (src, _, _, _, _, _) = fixture
+    group = vs.profile(src)
+    members = vs.profile_members[group]
+    substitute = vs.obj(2, parent=group, expanded=False)
+    output = {
+        "empty": [], "truncated": members[:-1], "extra": members + [substitute],
+        "substituted": members[:-2] + [substitute, members[-1]],
+        "reordered": members[:1] + members[1:3][::-1] + members[3:],
+        "repeated": members[:-2] + [members[0], members[-1]], "raised": members,
+    }[change]
+
+    def shallow(collect, options, traversal, first):
+        assert (options, traversal, first) == (0, 0, members[0])
+        for member in output:
+            collect(member)
+        if change == "raised":
+            raise ValueError("shallow callback traversal failed")
+
+    monkeypatch.setattr(vs, "ForEachObjectInList", shallow)
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Unreadable):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
+
+
+def test_native_callback_failure_cannot_hide_in_complete_profile(fixture, monkeypatch):
+    vs, _, ids, (src, _, _, _, _, _) = fixture
+    members = vs.profile_members[vs.profile(src)]
+
+    class UnreadableHandle:
+        def __str__(self):
+            raise ValueError("callback handle unreadable")
+
+    swallowed = []
+
+    def shallow(collect, options, traversal, first):
+        original(collect, options, traversal, first)
+        if first == members[0]:
+            try:
+                collect(UnreadableHandle())
+            except ValueError:
+                swallowed.append(True)
+
+    original = vs.ForEachObjectInList
+    monkeypatch.setattr(vs, "ForEachObjectInList", shallow)
+    with pytest.raises(drawing.Unreadable, match="callback"):
+        drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+    assert swallowed == []
+
+
+def test_invalid_profile_handle_never_reaches_next_obj(fixture, monkeypatch):
+    vs, _, ids, (src, _, _, _, _, _) = fixture
+    group = vs.profile(src)
+    invalid = vs.obj(0, parent=group, expanded=False)
+    vs.profile_members[group].append(invalid)
+    original, reads = vs.NextObj, []
+
+    def next_obj(member):
+        reads.append(member)
+        return original(member)
+
+    monkeypatch.setattr(vs, "NextObj", next_obj)
+    with pytest.raises(drawing.Unreadable, match="handle is invalid"):
+        drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+    assert invalid not in reads
+
+
+def test_profile_walk_rejects_non_direct_member(fixture):
+    vs, record, ids, (src, _, _, _, _, _) = fixture
+    group = vs.profile(src)
+    nested = vs.obj(11, parent=group, expanded=False)
+    shape = vs.obj(2, parent=nested, expanded=False)
+    vs.profile_members[nested] = [shape]
+    vs.profile_members[group].append(shape)
+    vs.member_next[shape] = 0
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Unreadable, match="direct member"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
+
+
+def test_selected_socket_type_changed(fixture):
+    vs, record, ids, (_, out, _, _, _, _) = fixture
+    vs.objects[out]["kind"] = 2
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Mismatch, match="Socket plug-in type changed"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "drift"
+
+
+def test_model_socket_uuid_roundtrip(fixture):
+    vs, record, ids, (_, out, _, _, _, _) = fixture
+    vs.uuid_lookup[ids["source"]["socket_uuid"]] = vs.generated_sockets[out]
+    scope = drawing.scan(vs)
+    with pytest.raises(drawing.Unreadable, match="profile Socket UUID"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
 
 
 def test_duplicate_field_names(fixture):
@@ -383,7 +562,7 @@ def test_selected_uuid_disagreement(fixture):
 
 def test_selected_plugin_type(fixture):
     vs, _, ids, (_, out, _, _, _, _) = fixture
-    ids["source"]["device_uuid"] = vs.GetObjectUuid(out)
+    ids["source"]["device_uuid"] = vs.GetObjectUuid(vs.generated_sockets[out])
     with pytest.raises(drawing.Mismatch, match="Device plug-in type changed"):
         drawing.pair(vs, drawing.scan(vs), ids, "LINE")
 

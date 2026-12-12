@@ -318,7 +318,6 @@ def trace(frame, event, _):
             assert frame.f_globals["__name__"].startswith("_vwmcp_picker_")
             helper = frame.f_globals["drawing"]
             assert Path(helper.__file__) == package / "cc_drawing.py"
-            helper._profile_member_count = lambda vs, group: vs.NumObj(group)
             launches.append(True)
             if mode == "late":
                 warm.RUNTIME_ID = "a" * 64

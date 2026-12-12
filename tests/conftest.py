@@ -105,7 +105,7 @@ class FakeConnectCADDrawing:
         self.uuid_lookup = {}
         self.name_lookup = {}
         self.profile_members = {}
-        self.profile_counts = {}
+        self.generated_sockets = {}
         self.field_reads = []
         self.layer_reads = []
         self.positions = {"formula": set(), "display": set()}
@@ -147,12 +147,18 @@ class FakeConnectCADDrawing:
         device = self.obj(86, "Device", dict(name=name, type=device_type), layer=layer, parent=parent)
         group = self.obj(11, expanded=False)
         self.objects[device]["profile"] = group
+        self.profile_members[group] = [self.obj(kind, parent=group, expanded=False)
+                                       for kind in (2, 15, 15)]
         member = self.socket(group, socket, direction, signal)
+        generated = self.obj(86, "Socket", self.fields(member).copy(), layer=layer, parent=device)
+        self.identify(generated)
+        self.generated_sockets[member] = generated
         self.identify(device)
         return device, member
 
     def socket(self, profile, name, direction, signal):
-        h = self.obj(86, "Socket", dict(name=name, type=direction, signal=signal), parent=profile)
+        h = self.obj(86, "Socket", dict(name=name, type=direction, signal=signal),
+                     parent=profile, expanded=False)
         self.profile_members.setdefault(profile, []).append(h)
         self.identify(h)
         return h
@@ -254,10 +260,16 @@ class FakeConnectCADDrawing:
         return next(iter(self.profile_members.get(h, ())), 0)
 
     def NextObj(self, h):
-        return self.member_next.get(h, self._following(self.profile_members[self.GetParent(h)], h))
+        if h in self.member_next:
+            return self.member_next[h]
+        return self._following(self.profile_members[self.GetParent(h)], h)
 
-    def NumObj(self, h):
-        return self.profile_counts.get(h, len(self.profile_members.get(h, ())))
+    def ForEachObjectInList(self, collect, obj_options, trav_options, first):
+        assert (obj_options, trav_options) == (0, 0)
+        assert first
+        members = self.profile_members[self.GetParent(first)]
+        for handle in members[members.index(first):]:
+            assert collect(handle) is False
 
     @staticmethod
     def _following(handles, h):

@@ -25,7 +25,7 @@ from vwmcp.journal import Journal
 DOCUMENT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("vwmcp_document", default=None)
 
 EXPECTED_BRIDGE_VERSION = "0.3.0"
-EXPECTED_RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
+EXPECTED_RUNTIME_ID = "fe8f76a146fd7a2e1138184841ef0ed5e848d2310c469218c2b86405ae96d150"
 # Vectorworks major versions this release was tested against (31 = 2026).
 TESTED_VW_MAJORS = {31: "2026", 32: "2027"}  # 2027: 32.1.1, live 2026-11-19 (vs-notes)
 

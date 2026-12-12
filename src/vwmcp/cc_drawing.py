@@ -7,7 +7,7 @@ import sys
 
 from . import cc_state
 
-RUNTIME_ID = "24d8b1dbfed7ac405e57b18734a7289d19dc1918d19997f563820b98cd785579"
+RUNTIME_ID = "fe8f76a146fd7a2e1138184841ef0ed5e848d2310c469218c2b86405ae96d150"
 
 
 TESTED_BUILDS = {(31, 7, 0, 1, 879357)}
@@ -238,9 +238,40 @@ def _fields(vs, handle, parametric, name, fields):
     return {field: _text(vs.GetRField(handle, name, field), name + "." + field) for field in fields}
 
 
-def _profile_member_count(vs, group):
-    # NumObj(group) is a synthetic test candidate pending T10's direct member count controls.
-    raise Unreadable("No independent profile member count has been qualified")
+def _profile_members(vs, group):
+    first = vs.FInGroup(group)
+    members = []
+    for member in _walk(first, vs.NextObj, "Device profile"):
+        _object_type(vs, member)
+        if not _same(vs.GetParent(member), group):
+            raise Unreadable("Expected a direct member of the Device profile")
+        members.append(member)
+
+    shallow_first = vs.FInGroup(group)
+    if not _same(first, shallow_first):
+        raise Unreadable("Cannot establish a stable first member of the Device profile")
+    _object_type(vs, shallow_first)
+    if not _same(vs.GetParent(shallow_first), group):
+        raise Unreadable("The first member is no longer in the Device profile")
+    shallow = []
+    callback_error = None
+
+    def collect(member):
+        nonlocal callback_error
+        try:
+            shallow.append(str(member))
+        except Exception as exc:
+            callback_error = exc
+        return False
+
+    vs.ForEachObjectInList(collect, 0, 0, shallow_first)
+    if callback_error is not None:
+        raise Unreadable("Cannot read a Device profile callback handle") from callback_error
+    if len(shallow) != len(members):
+        raise Unreadable("Incomplete Device profile walk")
+    if any(identity != str(member) for identity, member in zip(shallow, members)):
+        raise Unreadable("Device profile walks disagree on member identity or order")
+    return members
 
 
 def _require_unrelated_pio(vs, name, parametric):
@@ -257,11 +288,8 @@ def _sockets(vs, device, scope):
         return []
     if _object_type(vs, group) != 11:
         raise Unreadable("Invalid Device profile group")
-    count = _count(_profile_member_count(vs, group), "direct profile member")
     sockets = []
-    length = 0
-    for member in _walk(vs.FInGroup(group), vs.NextObj, "Device profile"):
-        length += 1
+    for member in _profile_members(vs, group):
         name, parametric = _plugin(vs, member)
         if name == "Socket":
             fields = _fields(vs, member, parametric, name, ("name", "type", "signal"))
@@ -276,8 +304,6 @@ def _sockets(vs, device, scope):
                 raise Unreadable("Expanded drawing coverage misses a profile Circuit")
         elif name is not None:
             _require_unrelated_pio(vs, name, parametric)
-    if length != count:
-        raise Unreadable("Incomplete Device profile walk")
     return sockets
 
 
@@ -300,7 +326,7 @@ def _devices(vs, scope):
     return devices
 
 
-def _selected(vs, plugins, uuid, name):
+def _selected_handle(vs, uuid, name):
     if not cc_state.valid_uuid(uuid):
         raise Unreadable("Invalid selected " + name + " UUID")
     handle = vs.GetObjectByUuid(uuid)
@@ -308,11 +334,16 @@ def _selected(vs, plugins, uuid, name):
         raise Mismatch("The selected " + name + " is missing")
     if _uuid(vs, handle, name) != uuid:
         raise Unreadable("The selected " + name + " UUID lookup disagrees")
+    return handle
+
+
+def _selected_device(vs, plugins, uuid):
+    handle = _selected_handle(vs, uuid, "Device")
     reached = plugins.get(str(handle))
     if reached is None:
-        raise Unreadable("Expanded drawing coverage misses the selected " + name)
-    if reached[1] != name:
-        raise Mismatch("The selected " + name + " plug-in type changed")
+        raise Unreadable("Expanded drawing coverage misses the selected Device")
+    if reached[1] != "Device":
+        raise Mismatch("The selected Device plug-in type changed")
     return handle
 
 
@@ -340,8 +371,10 @@ def pair(vs, scan, ids, signal):
     for end, _, direction in _ENDS:
         device_uuid = ids[end]["device_uuid"]
         socket_uuid = ids[end]["socket_uuid"]
-        device = _selected(vs, plugins, device_uuid, "Device")
-        socket = _selected(vs, plugins, socket_uuid, "Socket")
+        device = _selected_device(vs, plugins, device_uuid)
+        socket = _selected_handle(vs, socket_uuid, "Socket")
+        if _plugin(vs, socket)[0] != "Socket":
+            raise Mismatch("The selected Socket plug-in type changed")
         owners = [(handle, fields, sockets, socket_fields)
                   for handle, fields, sockets in devices
                   for member, uuid, socket_fields in sockets

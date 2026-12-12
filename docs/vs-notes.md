@@ -1266,3 +1266,17 @@ reverted; both censuses ended at their baselines.
   before creating a worksheet. Changing only the destination signal from
   LINE to HDMI after staging caused authorization to refuse. Cleanup removed
   the owned worksheet and preserved the original worksheet and circuit records.
+
+### ConnectCAD model profile traversal (macOS 31.7.0, build 879357)
+
+- In a disposable drawing, `FInGroup` / `NextObj` and shallow
+  `ForEachObjectInList(callback, 0, 0, first)` agreed in order. Independent
+  memberships gave counts of 6, 7, 7 and 8 as the probe added a direct group,
+  a rectangle inside that group, and a direct rectangle. Direct members
+  resolved back to the profile as their parent. Both profile walks start
+  from separately read first members.
+- The expanded walk reached the Devices. Model Socket UUIDs resolved in their
+  owners' direct profiles. The generated Sockets in the expanded walk had
+  distinct UUIDs and Device parents. Regeneration changed generated UUIDs
+  while the model UUIDs persisted through reopen. These drawing observations
+  precede qualification of the rebuilt writer.
