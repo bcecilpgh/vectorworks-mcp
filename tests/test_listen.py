@@ -140,3 +140,54 @@ def test_error_count_stays_on_label_after_later_success(root, fake_vs, monkeypat
     assert bridge.listen(root, vs_module=vs) == 1
     labels = [c for c in vs.calls if c[0] == "SetItemText"]
     assert "errors: 1" in labels[-1][3] and "Jobs run: 1" in labels[-1][3]
+
+
+def test_windows_listener_and_direct_imports_without_fcntl(root):
+    import subprocess
+    import sys
+
+    program = """
+import importlib.abc
+import json
+import sys
+import types
+from pathlib import Path
+
+# Load MCP dependencies on this interpreter’s real platform before simulating Windows.
+from mcp.server import mcpserver
+
+class NoFcntl(importlib.abc.MetaPathFinder):
+    attempts = []
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "fcntl":
+            self.attempts.append(fullname)
+            raise ModuleNotFoundError("fcntl unavailable", name=fullname)
+
+sys.platform = "win32"
+sys.modules.pop("fcntl", None)
+block = NoFcntl()
+sys.meta_path.insert(0, block)
+from vwmcp import cc_state, doctor, install, server
+import vwmcp_bridge as bridge
+
+root = Path(sys.argv[1])
+(root / "jobs").mkdir(parents=True)
+(root / "jobs" / "job.json").write_text(json.dumps({"id": "job", "code": "6 * 7"}))
+vs = types.ModuleType("vs")
+for method in ("CreateStaticText", "SetFirstLayoutItem", "SetBelowItem", "SetItemText",
+               "RegisterDialogForTimerEvents", "DeregisterDialogFromTimerEvents"):
+    setattr(vs, method, lambda *args: None)
+vs.CreateLayout = lambda *args: 7
+def run(dialog, handler):
+    handler(bridge.SETUP_DIALOG, 0)
+    handler(1, 0)
+    return 1
+vs.RunLayoutDialog = run
+assert bridge.listen(root, vs_module=vs) == 1
+assert json.loads((root / "results" / "job.json").read_text())["value"] == 42
+assert not block.attempts
+"""
+    result = subprocess.run([sys.executable, "-c", program, str(root)], capture_output=True,
+                            text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
