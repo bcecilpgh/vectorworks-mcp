@@ -104,6 +104,8 @@ def _result_value(home, request, reply):
     if op != "stage" and value.get("stage_id") != request["stage_id"]:
         raise ValueError("The stage reply identifies a different stage.")
     if status in _PHASES[op]:
+        if value.get("error") is not None and status not in ("drift", "unresolved"):
+            raise ValueError("The stage reply reports an error in a phase that does not allow one.")
         if reply.get("bridge_version") != EXPECTED_BRIDGE_VERSION:
             raise ValueError("The stage reply came from a different bridge version.")
         sid = state._sid(value.get("stage_id"))

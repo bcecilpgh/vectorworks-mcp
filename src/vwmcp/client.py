@@ -83,6 +83,24 @@ def _version_tuple(v: str | None) -> tuple:
         return ()
 
 
+def _validate_circuit_result(result: dict, job_id: str) -> None:
+    problem = "The ConnectCAD job reply has an invalid envelope or a different job ID."
+    if (not isinstance(result, dict) or result.get("id") != job_id
+            or type(result.get("ok")) is not bool):
+        raise BridgeError(problem)
+
+    error = result.get("error")
+    never_ran = result.get("never_ran", False)
+    if (error is not None and not isinstance(error, str)) or type(never_ran) is not bool:
+        raise BridgeError(problem)
+    if result["ok"]:
+        if error is not None or never_ran:
+            raise BridgeError(problem)
+    elif (result.get("value") is not None
+          or ((error or "").startswith("WrongDocument:") and not never_ran)):
+        raise BridgeError(problem)
+
+
 class Bridge:
     def __init__(
         self,
@@ -288,10 +306,8 @@ class Bridge:
         while time.monotonic() < deadline:
             if result_path.exists():
                 res = self._consume(result_path)
-                if circuit and (not isinstance(res, dict) or res.get("id") != job_id
-                                or type(res.get("ok")) is not bool
-                                or (res.get("error") is not None and not isinstance(res["error"], str))):
-                    raise BridgeError("The ConnectCAD job reply has an invalid envelope or a different job ID.")
+                if circuit:
+                    _validate_circuit_result(res, job_id)
                 self.bridge_version = res.get("bridge_version") or self.bridge_version
                 self.last_timing = {"claim_s": round(claimed_at - t0, 3),
                                     "total_s": round(time.monotonic() - t0, 3),

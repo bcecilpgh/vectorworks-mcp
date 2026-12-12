@@ -495,8 +495,13 @@ def test_replay_wrong_document_blocks_cleanup(isolated_python, menu):
             menu.raw.GetFName = wrong
             failed = _result(await menu.call(client, _ACTION, args))
             assert failed["status"] == "unresolved" and observed == ["checking"]
+            assert "Wrong.vwx" in failed["error"]
             assert failed["historical_circuit_uuid"] == circuit and "circuit_uuid" not in failed
             menu.raw.GetFName = get_name
+            historical = _result(await menu.call(client, _STAGE, _stage_arguments(menu)))
+            assert historical["status"] == "unresolved"
+            assert historical["error"] == failed["error"]
+            assert historical["historical_circuit_uuid"] == circuit and "picker_script" not in historical
             refused = _result(await menu.call(client, _ACTION, dict(args, action="cleanup")))
             assert refused["status"] == "refused" and refused["phase"] == "unresolved"
             assert "picker_script" not in refused
@@ -540,6 +545,7 @@ def test_locked_diagnostics_report_known_phase(isolated_python, menu, monkeypatc
             monkeypatch.setattr(menu.state, "retire", fail_retire)
             incomplete = _result(await menu.call(client, _ACTION, {"stage_id": sid, "action": "cleanup"}))
             assert incomplete["status"] == "incomplete" and incomplete["stage_id"] == sid
+            assert "fake final stage retirement failure" in incomplete["error"]
             assert not {"picker_script", "phase"} & incomplete.keys()
             assert menu.record(sid)["phase"] == "cleaning" and len(menu.deleted) == 1
 
@@ -634,7 +640,7 @@ def test_untrusted_stage_success(isolated_python, menu, monkeypatch, case):
         elif case == "wrong_job":
             response["id"] = "foreign-job"
         elif case == "bad_error":
-            response["error"] = 42
+            response.update(ok=False, value=None, error=42)
         elif case == "bad_version":
             response["bridge_version"] = "0.0.0"
         elif case == "bad_flag":
@@ -675,7 +681,8 @@ def test_untrusted_stage_success(isolated_python, menu, monkeypatch, case):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("case", ["verify_id", "verify_uuid", "verify_status", "cleanup_id", "cleanup_pins", "cleanup_phase"])
+@pytest.mark.parametrize("case", ["verify_id", "verify_uuid", "verify_status", "verify_error",
+                                 "cleanup_id", "cleanup_pins", "cleanup_phase"])
 def test_untrusted_action_success(isolated_python, menu, monkeypatch, case):
     write = menu.bridge._write_json_atomic
 
@@ -689,6 +696,8 @@ def test_untrusted_action_success(isolated_python, menu, monkeypatch, case):
         elif case == "verify_status":
             response["value"].update(status="ready", phase="ready")
             response["value"].pop("circuit_uuid")
+        elif case == "verify_error":
+            response["value"]["error"] = "verification also reports a failure"
         elif case == "cleanup_pins":
             response["value"].pop("worksheet_uuid")
         elif case == "cleanup_phase":
@@ -740,3 +749,89 @@ def test_stage_reply_binds_request(menu, tmp_path, pin):
     reply = connectcad_workflow.stage_circuit(bridge, args["document_path"], pair, args["signal"])
     assert reply["status"] == "uncertain" and "requested drawing, signal and pair" in reply["error"]
     assert "picker_script" not in reply and len(calls) == 1
+
+
+@pytest.mark.parametrize("case", ["success_error", "success_wrong_document", "success_never_ran",
+                                 "failed_with_value", "wrong_document_without_no_run", "nonboolean_no_run"])
+def test_contradictory_circuit_envelope(isolated_python, menu, monkeypatch, case):
+    write = menu.bridge._write_json_atomic
+    wrong_document = "WrongDocument: fake contradictory reply"
+
+    def altered(path, response):
+        assert response["ok"] is True and response["error"] is None
+        assert response["value"]["status"] == "ready"
+        if case == "success_error":
+            response["error"] = "also reported failure"
+        elif case == "success_wrong_document":
+            response["error"] = wrong_document
+        elif case == "success_never_ran":
+            response["never_ran"] = True
+        elif case == "failed_with_value":
+            response.update(ok=False, error=wrong_document, never_ran=True)
+        elif case == "wrong_document_without_no_run":
+            response.update(ok=False, value=None, error=wrong_document, never_ran=False)
+        elif case == "nonboolean_no_run":
+            response.update(ok=False, value=None, error="execution result unclear", never_ran=1)
+        write(path, response)
+
+    monkeypatch.setattr(menu.bridge, "_write_json_atomic", altered)
+
+    async def scenario():
+        async with stdio(isolated_python, menu.home) as client:
+            result = _result(await menu.call(client, _STAGE, _stage_arguments(menu)))
+            assert result["status"] == "uncertain" and "picker_script" not in result
+            assert "invalid envelope" in result["error"]
+
+    asyncio.run(scenario())
+    assert len(menu.create_args) == len(menu.payloads) == 1
+    sid = next((menu.home / "connectcad-live").iterdir()).name
+    assert menu.record(sid)["phase"] == "ready"
+
+
+def test_failed_cleanup_cannot_report_retirement(isolated_python, menu, monkeypatch):
+    write = menu.bridge._write_json_atomic
+
+    def changed_status(path, response):
+        assert response["ok"] is True and response["value"]["status"] == "incomplete"
+        assert "failed to finish retirement" in response["value"]["error"]
+        response["value"]["status"] = "cleaned"
+        write(path, response)
+
+    def fail_retirement(*args, **kwargs):
+        raise OSError("failed to finish retirement")
+
+    async def scenario():
+        async with stdio(isolated_python, menu.home) as client:
+            ready = _result(await menu.call(client, _STAGE, _stage_arguments(menu)))
+            sid = ready["stage_id"]
+            monkeypatch.setattr(menu.state, "retire", fail_retirement)
+            monkeypatch.setattr(menu.bridge, "_write_json_atomic", changed_status)
+            result = _result(await menu.call(client, _ACTION, {"stage_id": sid, "action": "cleanup"}))
+            assert result["status"] == "uncertain" and result["stage_id"] == sid
+            assert not {"picker_script", "phase"} & result.keys()
+            assert menu.record(sid)["phase"] == "cleaning" and len(menu.deleted) == 1
+            assert len(menu.payloads) == 2
+
+    asyncio.run(scenario())
+
+
+def test_replay_drift_preserves_error_and_history(isolated_python, menu):
+    async def scenario():
+        async with stdio(isolated_python, menu.home) as client:
+            ready = _result(await menu.call(client, _STAGE, _stage_arguments(menu)))
+            sid = ready["stage_id"]
+            args = {"stage_id": sid, "action": "verify"}
+            menu.invoke(sid, returned=True)
+            handle = menu.attach(sid)
+            circuit = menu.raw.GetObjectUuid(handle)
+            verified = _result(await menu.call(client, _ACTION, args))
+            assert verified["status"] == "verified" and verified["circuit_uuid"] == circuit
+
+            menu.raw.fields(handle)["Signal"] = "HDMI"
+            drift = _result(await menu.call(client, _ACTION, args))
+            assert drift["status"] == "drift" and "Signal" in drift["error"]
+            assert drift["historical_circuit_uuid"] == circuit and "circuit_uuid" not in drift
+            historical = _result(await menu.call(client, _STAGE, _stage_arguments(menu)))
+            assert historical == drift and "picker_script" not in historical
+
+    asyncio.run(scenario())
