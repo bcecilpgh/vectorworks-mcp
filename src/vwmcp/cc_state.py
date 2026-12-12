@@ -12,7 +12,7 @@ from uuid import RFC_4122, UUID, uuid4
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
+RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
 
 _ROOT = "connectcad-live"
 _RECORD = "stage.json"

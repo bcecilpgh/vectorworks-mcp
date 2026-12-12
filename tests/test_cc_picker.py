@@ -180,6 +180,9 @@ def test_launch_preserves_ready_on_refusal(native, monkeypatch, case, reason):
     sid = p.sid
     original = p.record(sid)
     packet = p.path.read_bytes()
+    if case in ("queue", "abandoned"):
+        monkeypatch.setattr(p.drawing, "preflight_picker",
+                            lambda *_: pytest.fail("drawing preflight ran with a busy queue"))
     with ExitStack() as locks:
         if case == "legacy":
             (p.home / "connectcad-stages").mkdir()
@@ -500,19 +503,59 @@ def test_picker_process_death(picker, isolated_python, tmp_path, mode, phase, ca
 
 
 def test_refuses_changed_queue_directory(native, monkeypatch):
+    from contextlib import contextmanager
+
     p = native
-    idle = p.guard.require_idle
+    jobs = p.guard.jobs
 
-    def exchange(home, **kwargs):
-        jobs = home / "jobs"
-        jobs.rename(home / "previous-jobs")
-        jobs.mkdir()
-        idle(home, **kwargs)
+    @contextmanager
+    def acquire(home, **kwargs):
+        with jobs(home, **kwargs) as fd:
+            jobs_dir = home / "jobs"
+            jobs_dir.rename(home / "previous-jobs")
+            jobs_dir.mkdir()
+            yield fd
 
-    monkeypatch.setattr(p.guard, "require_idle", exchange)
+    monkeypatch.setattr(p.guard, "jobs", acquire)
+    monkeypatch.setattr(p.drawing, "preflight_picker",
+                        lambda *_: pytest.fail("drawing preflight ran with a replaced queue"))
     with pytest.raises(p.guard.QueueError, match="locked jobs directory has changed"):
         p.runtime.launch(p.raw, p.bridge, p.home, p.sid)
     assert p.menus == [] and p.record(p.sid)["phase"] == "ready"
+
+
+@pytest.mark.parametrize("change", ("exchange", "job", "result", "legacy"))
+def test_refuses_queue_change_during_preflight(native, monkeypatch, change):
+    p = native
+    original = p.record(p.sid)
+    assert original["phase"] == "ready"
+    preflight = p.drawing.preflight_picker
+    reason = {
+        "exchange": "locked jobs directory has changed",
+        "job": "queue is busy.*pending.json",
+        "result": "queue is busy.*pending.tmp",
+        "legacy": "legacy ConnectCAD state",
+    }[change]
+
+    def change_queue(vs, record):
+        preflight(vs, record)
+        jobs = p.home / "jobs"
+        if change == "exchange":
+            jobs.rename(p.home / "previous-jobs")
+            jobs.mkdir()
+        elif change == "job":
+            (jobs / "pending.json").write_text("{}", encoding="utf-8")
+        elif change == "result":
+            results = p.home / "results"
+            results.mkdir()
+            (results / "pending.tmp").touch()
+        else:
+            (p.home / "connectcad-stages").mkdir()
+
+    monkeypatch.setattr(p.drawing, "preflight_picker", change_queue)
+    with pytest.raises(p.guard.QueueError, match=reason):
+        p.runtime.launch(p.raw, p.bridge, p.home, p.sid)
+    assert p.menus == [] and p.record(p.sid) == original
 
 
 def test_refuses_setting_change_during_preflight(native, monkeypatch):
@@ -553,6 +596,8 @@ def test_legacy_after_exclusion(native, monkeypatch):
             yield fd
 
     monkeypatch.setattr(p.guard, "jobs", acquire)
+    monkeypatch.setattr(p.drawing, "preflight_picker",
+                        lambda *_: pytest.fail("drawing preflight ran with legacy state"))
     with pytest.raises(p.guard.QueueError, match="legacy"):
         p.runtime.launch(p.raw, p.bridge, p.home, p.sid)
     assert p.menus == [] and p.record(p.sid)["phase"] == "ready"

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import cc_drawing as drawing, cc_state as state, queue_guard
 
-RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
+RUNTIME_ID = "16e66d1b208376bf00e7468b05cdc612f07a0d7924baf7c9f60629604a9b3625"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
@@ -86,6 +86,8 @@ def launch(vs, bridge, home: Path, sid: str) -> None:
                 raise state.StateError("The native picker command is unavailable. Check the Vectorworks installation.")
             if queue_guard.setting(setting_path, default) != setting:
                 raise state.StateError("The installed home selection changed. Recheck the setup and stage status.")
+            queue_guard.require_current(home)
+            queue_guard.require_idle(home, jobs_fd=jobs_fd)
             try:
                 invoking = dict(record, phase="invoking")
                 state.save(root, invoking, package=package)
