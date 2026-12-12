@@ -36,7 +36,9 @@ import traceback
 import types
 from pathlib import Path
 
-BRIDGE_VERSION = "0.2.1"
+BRIDGE_VERSION = "0.3.0"
+CIRCUIT_API = 1
+RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"
@@ -272,8 +274,16 @@ def load_tables(vs_module, here=None):
     key = (tuple(os.path.getmtime(p) if os.path.isfile(p) else None for p in (tp, sp)), id(vs_module))
     if _CACHE["tables_key"] == key and _CACHE["tables"] is not None:
         return _CACHE["tables"]
+    types = (_read_json(tp) or {}).get("f") or {}
+    safety = _read_json(sp) or {}
+    tables = _table_values(vs_module, types, safety)
+    _CACHE["tables"], _CACHE["tables_key"] = tables, key
+    return tables
+
+
+def _table_values(vs_module, types, safety_classes):
     types_table = {}
-    for name, entry in (((_read_json(tp) or {}).get("f")) or {}).items():
+    for name, entry in types.items():
         codes = entry.get("t")
         if codes is None:
             continue
@@ -285,13 +295,39 @@ def load_tables(vs_module, here=None):
             continue
         types_table[name] = (codes, entry.get("a", ""))
     safety = {}
-    for reason, names in (_read_json(sp) or {}).items():
+    for reason, names in safety_classes.items():
         if reason in ("crash", "hang", "interactive"):
             for n in names:
                 safety[n] = reason
-    tables = {"types": types_table, "safety": safety}
-    _CACHE["tables"], _CACHE["tables_key"] = tables, key
-    return tables
+    return {"types": types_table, "safety": safety}
+
+
+def _fresh_checked_vs(vs_module, package):
+    """Bind the ConnectCAD wrapper to newly read and validated installed tables."""
+    from . import cc_state
+
+    try:
+        types = json.loads(cc_state.runtime_file(package / TYPES_FILE).decode("utf-8"),
+                           object_pairs_hook=cc_state._unique)["f"]
+        safety = json.loads(cc_state.runtime_file(package / SAFETY_FILE).decode("utf-8"),
+                            object_pairs_hook=cc_state._unique)
+        if not isinstance(types, dict) or not types or any(
+                not name.isidentifier() or not isinstance(entry, dict)
+                or not isinstance(entry.get("a"), str) or not isinstance(entry.get("t"), str)
+                or not set(entry["t"]) <= set(_TYPE_NAME)
+                for name, entry in types.items()):
+            raise ValueError("invalid type table")
+        policy = [safety[reason] for reason in ("crash", "hang", "interactive")]
+        if not any(policy) or any(not isinstance(names, list)
+                                  or any(not isinstance(name, str) or not name.isidentifier()
+                                         for name in names) for names in policy):
+            raise ValueError("invalid safety table")
+        tables = _table_values(vs_module, types, safety)
+        if not tables["types"]:
+            raise ValueError("no type definitions match the live API")
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise VSUnsafeError("Repair the installed checked bridge tables and restart Vectorworks. %s" % exc) from exc
+    return CheckedVS(vs_module, tables, allow_dialogs=False)
 
 
 # ----------------------------------------------------------------- running
@@ -322,6 +358,19 @@ def _compiled_lib(lib):
 def _execute(code, vs_module, libs=()):
     """Run code after the helper libraries; return the value: the last
     expression unless the code assigns `result`."""
+    missing = object()
+    previous = getattr(sys, "_vwmcp_bridge_execution", missing)
+    sys._vwmcp_bridge_execution = True
+    try:
+        return _execute_code(code, vs_module, libs)
+    finally:
+        if previous is missing:
+            sys.__dict__.pop("_vwmcp_bridge_execution", None)
+        else:
+            sys._vwmcp_bridge_execution = previous
+
+
+def _execute_code(code, vs_module, libs):
     scope = {"vs": vs_module, "__name__": "__vwmcp__"}
     for lib in libs:
         exec(_compiled_lib(lib), scope)

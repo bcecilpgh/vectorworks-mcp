@@ -445,14 +445,19 @@ def test_no_change_requires_return(sample, normal_return):
 
 
 def test_script_bytes_frozen():
+    from vwmcp import app
+
+    assert state.RUNTIME_ID == app.EXPECTED_RUNTIME_ID
     data = state.script(Path('/Fixed Home/with "\\special'), SID, PACKAGE)
     ast.parse(data, feature_version=(3, 9))
     ast.parse(Path(state.__file__).read_text(), feature_version=(3, 9))
-    assert hashlib.sha256(data.encode()).hexdigest() == "359641281c2aec450193539199e7ac4cf729a19d58873ab71ce9867e9e8818af"
+    assert data.count(state.RUNTIME_ID) == 1
+    template = data.replace(state.RUNTIME_ID, "0" * 64)
+    assert hashlib.sha256(template.encode()).hexdigest() == "e55e2f5256677f37f4ea680428bc2842f50883bb60fe9f196d230ddb1e2b03fa"
     assert "launch(" in data and "Run Script" in data
 
 
-@pytest.mark.parametrize("alter", ["home", "sid", "code", "json", "relative", "dots", "long"])
+@pytest.mark.parametrize("alter", ["home", "sid", "code", "runtime", "json", "relative", "dots", "long"])
 def test_script_binding(sample, alter, monkeypatch):
     home, record = sample
     real_open = os.open
@@ -470,6 +475,7 @@ def test_script_binding(sample, alter, monkeypatch):
             "home": state.script(home / "elsewhere", SID, PACKAGE),
             "sid": state.script(home, OTHER, PACKAGE),
             "code": text + "unexpected()\n",
+            "runtime": text.replace(state.RUNTIME_ID, "a" * 64),
             "json": first + " []\n" + rest,
             "relative": text.replace(str(PACKAGE), "relative/package"),
             "dots": text.replace(str(PACKAGE), str(PACKAGE) + "/../vwmcp"),
@@ -810,3 +816,38 @@ def test_empty_repair_and_retirement_refuse_unknown_entries(sample):
         assert state.snapshot(home, SID) is None
         assert not target.exists()
         assert (sibling / "keep").read_text() == "untouched"
+
+
+def test_runtime_critical_file_uses_nonblocking_nofollow(sample, monkeypatch):
+    home, _ = sample
+    critical = home / "__init__.py"
+    critical.write_bytes(b"safe bootstrap bytes")
+    real_open = os.open
+    seen = []
+
+    def opening(path, flags, *args, **kwargs):
+        if path == critical:
+            seen.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    assert state.runtime_file(critical) == b"safe bootstrap bytes"
+    assert len(seen) == 1
+    assert seen[0] & os.O_NOFOLLOW and seen[0] & os.O_NONBLOCK
+
+
+def test_runtime_critical_file_refuses_link_before_open(sample, monkeypatch):
+    home, _ = sample
+    inert = home / "inert"
+    inert.write_bytes(b"inert")
+    linked = home / "__init__.py"
+    linked.symlink_to(inert)
+    real_open = os.open
+
+    def opening(path, flags, *args, **kwargs):
+        assert path != linked, "a linked source reached os.open"
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    with pytest.raises(RuntimeError, match="regular, non-link"):
+        state.runtime_file(linked)

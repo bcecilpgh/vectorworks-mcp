@@ -1128,3 +1128,115 @@ def test_stage_preserves_exact_supported_signals(job, signal):
         job.raw.fields(socket)["signal"] = signal
     sid = job.stage()
     assert job.record(sid)["signal"] == job.raw.formula[3][2] == signal
+
+
+def test_runtime_id_framing(embedded):
+    import ast
+    import re
+    import struct
+    from vwmcp import app
+
+    paths = [BRIDGE_SOURCE / "vwmcp_bridge.py"]
+    paths += [HOST_SOURCE / "vwmcp" / (name + ".py")
+              for name in ("cc_runtime", "cc_drawing", "cc_state", "queue_guard")]
+    files = {path.name: path.read_bytes() for path in paths}
+
+    def digest(contents):
+        frames = []
+        for name, raw in sorted(contents.items()):
+            normalized = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+            tree = ast.parse(normalized, feature_version=(3, 9))
+            literal, = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == "RUNTIME_ID"
+                                for target in node.targets)]
+            assert re.fullmatch(r"[0-9a-f]{64}", literal.value)
+            assert literal.value == app.EXPECTED_RUNTIME_ID
+            raw = normalized.encode()
+            offset = sum(len(line) + 1 for line in raw.split(b"\n")[:literal.lineno - 1])
+            start = offset + literal.col_offset + 1
+            for field in (name.encode(), raw[:start] + b"0" * 64 + raw[start + 64:]):
+                frames.extend((struct.pack(">Q", len(field)), field))
+        return hashlib.sha256(b"".join(frames)).hexdigest()
+
+    installed = {name: (embedded.package / name).read_bytes() for name in files}
+    assert digest(files) == digest(installed) == app.EXPECTED_RUNTIME_ID
+    changed = dict(files)
+    changed["cc_drawing.py"] += b"\n"
+    assert digest(changed) != digest(files)
+    for ending in (b"\r\n", b"\r"):
+        assert digest({name: raw.replace(b"\n", ending) for name, raw in files.items()}) == digest(files)
+
+
+@pytest.mark.parametrize("case", ("valid", "wrong_host", "bridge", "helper", "disk", "disk_id", "missing", "split",
+                                  "capability", "origin", "spec_origin"))
+def test_runtime_admission(embedded, monkeypatch, case):
+    from vwmcp import app
+
+    e, expected = embedded, app.EXPECTED_RUNTIME_ID
+    if case == "wrong_host":
+        expected = "a" * 64
+    elif case in ("bridge", "helper"):
+        module = e.bridge if case == "bridge" else e.drawing
+        monkeypatch.setattr(module, "RUNTIME_ID", "a" * 64, raising=False)
+    elif case == "disk":
+        path = e.package / "cc_state.py"
+        path.write_bytes(path.read_bytes() + b"\n# mixed installer cut\n")
+    elif case == "disk_id":
+        path = e.package / "cc_state.py"
+        source = path.read_bytes()
+        old = ('RUNTIME_ID = "%s"' % expected).encode()
+        assert source.count(old) == 1
+        path.write_bytes(source.replace(old, b'RUNTIME_ID = "' + b"a" * 64 + b'"'))
+    elif case == "missing":
+        (e.package / "queue_guard.py").unlink()
+    elif case == "split":
+        monkeypatch.setattr(e.bridge, "__package__", "")
+    elif case == "capability":
+        monkeypatch.setattr(e.bridge, "CIRCUIT_API", True, raising=False)
+    elif case == "origin":
+        monkeypatch.setattr(e.drawing, "__file__", str(HOST_SOURCE / "vwmcp" / "cc_drawing.py"))
+    elif case == "spec_origin":
+        monkeypatch.setattr(e.drawing.__spec__, "origin", str(HOST_SOURCE / "vwmcp" / "cc_drawing.py"))
+    if case == "valid":
+        assert e.runtime.require_runtime(e.bridge, expected) == e.package
+    else:
+        with pytest.raises(Exception, match="restart Vectorworks"):
+            e.runtime.require_runtime(e.bridge, expected)
+
+
+@pytest.mark.parametrize(("table", "contents"), (
+    ("vs_types.json", None), ("vs_safety.json", None),
+    ("vs_types.json", b"{}"), ("vs_safety.json", b"{}"),
+    ("vs_types.json", b'{"f":{"CreateWS":{"a":"name, rows, cols","t":"???"}}}'),
+    ("vs_safety.json", b'{"crash":[],"hang":[],"interactive":"SetWSCellFormula"}'),
+    ("vs_safety.json", b'{"crash":[],"hang":[],"interactive":[]}'),
+    ("vs_types.json", b'{"f": {}, "f": {"CreateWS":{"a":"name, rows, cols","t":"SII"}}}'),
+), ids=("missing_types", "missing_safety", "empty_types", "empty_safety",
+        "bad_type_codes", "bad_safety_value", "empty_policy", "duplicate_types"))
+def test_fresh_check_refuses_invalid_warm_tables(job, table, contents):
+    e = job
+    assert e.bridge.load_tables(e.raw)["types"]
+    path = e.package / table
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_bytes(contents)
+    with pytest.raises(Exception, match="checked.*tables"):
+        e.bridge._fresh_checked_vs(e.raw, e.package)
+
+
+def test_fresh_check_uses_current_disk_with_same_mtime(job):
+    e = job
+    old = e.bridge.load_tables(e.raw)
+    path = e.package / "vs_safety.json"
+    times = path.stat()
+    data = json.loads(path.read_bytes())
+    data["interactive"].append("CreateWS")
+    path.write_text(json.dumps(data), encoding="utf-8")
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert e.bridge.load_tables(e.raw) is old and "CreateWS" not in old["safety"]
+    safe = e.bridge._fresh_checked_vs(e.raw, e.package)
+    assert type(safe) is e.bridge.CheckedVS and safe._vw_dialogs is False
+    with pytest.raises(e.bridge.VSUnsafeError):
+        safe.CreateWS("unused", 4, 22)
+    assert e.writes == []

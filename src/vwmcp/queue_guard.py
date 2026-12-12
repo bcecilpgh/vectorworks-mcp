@@ -6,6 +6,8 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
+
 
 class QueueError(RuntimeError):
     """The queue could not be safely accessed."""
@@ -114,7 +116,7 @@ def sender(home: Path, *, current=False, create=True):
         yield fd
 
 
-def require_idle(home: Path) -> None:
+def require_idle(home: Path, *, jobs_fd=None) -> None:
     """Require no outstanding or ambiguous job or result publication."""
     home = Path(home)
     for directory, terminal in ((home / "jobs", ".cancelled"), (home / "results", ".json")):
@@ -126,6 +128,9 @@ def require_idle(home: Path) -> None:
                     continue
                 raise
             try:
+                if directory.name == "jobs" and jobs_fd is not None:
+                    if _identity(os.fstat(fd)) != _identity(os.fstat(jobs_fd)):
+                        raise QueueError("The locked jobs directory has changed")
                 with os.scandir(fd) as entries:
                     for entry in entries:
                         if not entry.name.endswith(terminal) or not entry.is_file(follow_symlinks=False):

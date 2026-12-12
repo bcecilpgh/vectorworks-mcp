@@ -10,7 +10,9 @@ import stat
 from typing import NamedTuple, Optional
 from uuid import RFC_4122, UUID, uuid4
 
-RUNTIME_ID = "0000000000000000000000000000000000000000000000000000000000000000"
+BRIDGE_VERSION = "0.3.0"
+CIRCUIT_API = 1
+RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
 
 _ROOT = "connectcad-live"
 _RECORD = "stage.json"
@@ -416,7 +418,7 @@ def _atomic(root, fd, sid, stage, name, data, files):
     _locked(root)
 
 
-def save(root: Path, record: dict) -> None:
+def save(root: Path, record: dict, *, package: Optional[Path] = None) -> None:
     """Publish one validated transition, or leave the visible evidence for recovery."""
     _shape(record, _FIELDS, "stage")
     sid = _sid(record["stage_id"])
@@ -425,7 +427,7 @@ def save(root: Path, record: dict) -> None:
     members = _membership(fd, sync=True)
     data = (json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     if sid in members:
-        with _observe(root, fd, sid, members) as (stage, current):
+        with _observe(root, fd, sid, members, package) as (stage, current):
             _transition(current.record, record)
             _require(record["phase"] != "ready" or current.picker is not None,
                      "Ready stage script is missing")
@@ -466,6 +468,15 @@ def check_script(root: Path, sid: str, package: Path) -> Path:
     with _observe(root, fd, sid, _membership(fd, sync=True), package) as (_, current):
         _require(current.picker is not None, "Stage script is missing")
     return root / sid / _PICKER
+
+
+def ready_for_picker(root: Path, sid: str, package: Path) -> dict:
+    """Read and sync a ready stage and its exact published launcher under the lock."""
+    _sid(sid)
+    fd = _locked(root)
+    with _observe(root, fd, sid, _membership(fd, sync=True), package) as (_, current):
+        _require(current.record["phase"] == "ready", "The stage is no longer ready")
+        return current.record
 
 
 def _remove_directory(root, fd, sid, stage):
@@ -548,64 +559,173 @@ def script(home: Path, sid: str, package: Path) -> str:
     package = _path(os.fspath(package))
     header = _PACKAGE_LINE.decode("ascii") + json.dumps(str(package))
     _require(len(header) <= _PACKAGE_LIMIT, "Stage script package path is too long")
-    binding = "_run(%s, %r, %s, %r)\n" % (ascii(str(home)), _sid(sid), ascii(str(package)), RUNTIME_ID)
-    result = header + "\n" + _LOADER + binding
+    binding = "_run(%s, %r, %s, %r, %r, %d)\n" % (
+        ascii(str(home)), _sid(sid), ascii(str(package)), RUNTIME_ID, BRIDGE_VERSION, CIRCUIT_API)
+    result = header + "\n" + _NATIVE_GUARD + _RUNTIME_CHECKS + _LOAD_PICKER + binding
     _require(len(result.encode("utf-8")) <= _SCRIPT_LIMIT, "Stage script is too large")
     return result
 
 
-_LOADER = """import sys
+# This code must run before any installed module is trusted. The installed
+# runtime repeats the same checks while holding the picker locks.
+_RUNTIME_CHECKS = r"""
+import hashlib
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+_RUNTIME_FILES = ("cc_drawing.py", "cc_runtime.py", "cc_state.py",
+                  "queue_guard.py", "vwmcp_bridge.py")
+_RUNTIME_BINDINGS = {"cc_runtime.py": {"drawing": "cc_drawing.py", "state": "cc_state.py",
+                                       "queue_guard": "queue_guard.py"},
+                     "cc_drawing.py": {"cc_state": "cc_state.py"}}
+_INSTALL_ACTION = "Repair the Vectorworks MCP plug-in installation and restart Vectorworks."
+_RESTART_ACTION = "Restart Vectorworks to clear the cached MCP plug-in."
+_INITIALIZER = b'\x22\x22\x22vectorworks-mcp bridge package (see vwmcp_bridge.py).\x22\x22\x22\n'
+_ID = re.compile(r'^RUNTIME_ID = "([0-9a-f]{64})"$', re.MULTILINE)
+
+def _signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def runtime_file(path):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise RuntimeError(str(path) + " must be a regular, non-link file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if _signature(os.fstat(fd)) != _signature(before):
+            raise RuntimeError(str(path) + " changed while opening")
+        data = stream.read()
+        if _signature(os.fstat(fd)) != _signature(before) or _signature(path.lstat()) != _signature(before):
+            raise RuntimeError(str(path) + " changed while reading")
+    return data
+
+def runtime_sources(directory, expected):
+    try:
+        if (directory.resolve(strict=True) != directory or not directory.is_dir()
+                or directory.name != "vwmcp"):
+            raise RuntimeError("The ConnectCAD plug-in directory is not canonical")
+        initializer = runtime_file(directory / "__init__.py")
+        if initializer != _INITIALIZER:
+            raise RuntimeError("The ConnectCAD package initializer has changed")
+        sources = {}
+        digest = hashlib.sha256()
+        for name in sorted(_RUNTIME_FILES, key=str.encode):
+            text = runtime_file(directory / name).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            match, = _ID.finditer(text)
+            if match[1] != expected:
+                raise RuntimeError(name + " has a different runtime ID")
+            start, end = match.span(1)
+            sources[name] = text
+            for field in (name.encode("utf-8"), (text[:start] + "0" * 64 + text[end:]).encode("utf-8")):
+                digest.update(len(field).to_bytes(8, "big"))
+                digest.update(field)
+        if digest.hexdigest() != expected:
+            raise RuntimeError("The installed ConnectCAD source digest differs")
+        return initializer, sources
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RuntimeError(_INSTALL_ACTION + " " + str(exc)) from exc
+
+def check_loaded(module, directory, filename, expected, version, api, action):
+    spec = getattr(module, "__spec__", None)
+    if (getattr(module, "__file__", None) != str(directory / filename)
+            or getattr(spec, "origin", None) != str(directory / filename)):
+        raise RuntimeError(action + " Foreign origin for " + filename)
+    if filename == "__init__.py":
+        if list(getattr(module, "__path__", ())) != [str(directory)]:
+            raise RuntimeError(action + " Foreign menu package search path")
+    elif getattr(module, "RUNTIME_ID", None) != expected:
+        raise RuntimeError(action + " Different loaded runtime ID for " + filename)
+    if filename == "vwmcp_bridge.py":
+        live_api = getattr(module, "CIRCUIT_API", None)
+        if getattr(module, "BRIDGE_VERSION", None) != version or type(live_api) is not int or live_api != api:
+            raise RuntimeError(action + " Missing live ConnectCAD bridge capability")
+    for binding, dependency in _RUNTIME_BINDINGS.get(filename, {}).items():
+        check_loaded(getattr(module, binding, None), directory, dependency, expected, version, api, action)
+
+def check_menu_cache(directory, expected, version, api):
+    package = sys.modules.get("vwmcp")
+    if "vwmcp" in sys.modules:
+        check_loaded(package, directory, "__init__.py", expected, version, api, _RESTART_ACTION)
+    for filename in _RUNTIME_FILES:
+        stem = filename[:-3]
+        for name in ("vwmcp." + stem, stem):
+            if name in sys.modules:
+                check_loaded(sys.modules[name], directory, filename, expected, version, api, _RESTART_ACTION)
+        if package is not None and stem in vars(package):
+            check_loaded(vars(package)[stem], directory, filename, expected, version, api, _RESTART_ACTION)
+"""
+_checks = {}
+exec(compile(_RUNTIME_CHECKS, "<ConnectCAD runtime checks>", "exec"), _checks)
+runtime_sources = _checks["runtime_sources"]
+runtime_file = _checks["runtime_file"]
+check_loaded = _checks["check_loaded"]
+check_menu_cache = _checks["check_menu_cache"]
+
+
+_NATIVE_GUARD = """import sys
+
+def _checked_proxy(value):
+    return any(cls.__name__ == "CheckedVS" for cls in type(value).__mro__)
 
 def _require_native():
     frame = sys._getframe()
     while frame is not None:
         if (frame.f_globals.get("__name__") in ("__vwmcp__", "__vwmcp_user__")
                 or frame.f_locals.get("__name__") in ("__vwmcp__", "__vwmcp_user__")
-                or type(frame.f_locals.get("vs")).__name__ == "CheckedVS"
-                or type(frame.f_globals.get("vs")).__name__ == "CheckedVS"):
+                or _checked_proxy(frame.f_locals.get("vs"))
+                or _checked_proxy(frame.f_globals.get("vs"))):
             raise RuntimeError("Use Vectorworks Run Script outside the MCP bridge.")
         frame = frame.f_back
     if (getattr(sys, "_vwmcp_bridge_execution", False)
-            or type(sys.modules.get("vs")).__name__ == "CheckedVS"):
+            or _checked_proxy(sys.modules.get("vs"))):
         raise RuntimeError("Use Vectorworks Run Script outside the MCP bridge.")
 
 _require_native()
 
-def _run(home, sid, package, runtime_id):
+"""
+
+
+_LOAD_PICKER = """
+def _run(home, sid, package, runtime_id, version, api):
     import importlib
     import importlib.util
-    from pathlib import Path
     import vs
 
     name = "_vwmcp_picker_" + sid
     try:
         directory = Path(package)
-        initializer = directory / "__init__.py"
-        if (directory.resolve(strict=True) != directory
-                or not initializer.is_file() or initializer.is_symlink()
-                or initializer.read_bytes() != b'\x22\x22\x22vectorworks-mcp bridge package (see vwmcp_bridge.py).\x22\x22\x22\\n'):
-            raise RuntimeError("Repair the Vectorworks MCP installation and restart Vectorworks.")
+        check_menu_cache(directory, runtime_id, version, api)
+        initializer, sources = runtime_sources(directory, runtime_id)
         if any(key == name or key.startswith(name + ".") for key in sys.modules):
             raise RuntimeError("Close the picker before running this stage again.")
         try:
             spec = importlib.util.spec_from_file_location(
-                name, initializer, submodule_search_locations=[str(directory)])
+                name, directory / "__init__.py", submodule_search_locations=[str(directory)])
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
-            spec.loader.exec_module(module)
+            # Compile the validated bytes directly. An installed bytecode cache is not evidence.
+            exec(compile(initializer, str(directory / "__init__.py"), "exec"), vars(module))
+            for stem in ("cc_state", "cc_drawing", "queue_guard", "cc_runtime", "vwmcp_bridge"):
+                filename = stem + ".py"
+                origin = directory / filename
+                spec = importlib.util.spec_from_file_location(name + "." + stem, origin)
+                sibling = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = sibling
+                exec(compile(sources[filename], str(origin), "exec"), vars(sibling))
+                setattr(module, stem, sibling)
             bridge = importlib.import_module(".vwmcp_bridge", name)
             runtime = importlib.import_module(".cc_runtime", name)
-            if (getattr(bridge, "BRIDGE_VERSION", None) != "0.3.0"
-                    or getattr(bridge, "CIRCUIT_API", None) != 1
-                    or getattr(bridge, "RUNTIME_ID", None) != runtime_id
-                    or getattr(runtime, "RUNTIME_ID", None) != runtime_id):
-                raise RuntimeError("Repair the Vectorworks MCP installation and restart Vectorworks.")
+            check_loaded(bridge, directory, "vwmcp_bridge.py", runtime_id, version, api, _INSTALL_ACTION)
             runtime.launch(vs, bridge, Path(home), sid)
         finally:
             for key in tuple(sys.modules):
                 if key == name or key.startswith(name + "."):
                     del sys.modules[key]
     except Exception as exc:
-        vs.AlrtDialog("ConnectCAD picker refused: " + str(exc))
+        vs.AlrtDialog("ConnectCAD picker refused: " + (str(exc) or type(exc).__name__)
+                      + "\\nCheck the ConnectCAD stage status before proceeding.")
 
 """

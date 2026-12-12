@@ -1,9 +1,13 @@
 """Authoritative ConnectCAD stage operations inside the Vectorworks bridge."""
 
+import importlib
+import sys
 from pathlib import Path
 from uuid import uuid4
 
-from . import cc_drawing as drawing, cc_state as state
+from . import cc_drawing as drawing, cc_state as state, queue_guard
+
+RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
@@ -35,19 +39,68 @@ def _request_op(request):
     return op
 
 
-def _package():
-    package = Path(__file__).resolve(strict=True).parent
-    for helper, filename in ((drawing, "cc_drawing.py"), (state, "cc_state.py")):
-        if Path(helper.__file__).resolve(strict=True) != package / filename:
-            raise state.StateError("The checked job requires its sibling ConnectCAD helpers")
+def require_runtime(bridge, expected_runtime_id: str) -> Path:
+    """Check one real installed package and all five loaded runtime identities."""
+    action = "Repair the Vectorworks MCP plug-in installation and restart Vectorworks."
+    if not __package__ or getattr(bridge, "__package__", None) != __package__:
+        raise state.StateError(action + " A sibling installed runtime is required.")
+    package = Path(__file__).parent
+    state.runtime_sources(package, expected_runtime_id)
+    bindings = {"cc_drawing": drawing, "cc_runtime": sys.modules[__name__],
+                "cc_state": state, "queue_guard": queue_guard, "vwmcp_bridge": bridge}
+    parent = sys.modules.get(__package__)
+    state.check_loaded(parent, package, "__init__.py", expected_runtime_id,
+                       state.BRIDGE_VERSION, state.CIRCUIT_API, action)
+    for name, module in bindings.items():
+        filename = name + ".py"
+        for loaded in (module, sys.modules.get(__package__ + "." + name), getattr(parent, name, None)):
+            state.check_loaded(loaded, package, filename, expected_runtime_id,
+                               state.BRIDGE_VERSION, state.CIRCUIT_API, action)
     return package
 
 
-def _writers(vs, package, *names):
+def launch(vs, bridge, home: Path, sid: str) -> None:
+    """Consume one ready stage from the native Vectorworks Run Script context."""
+    if getattr(sys, "_vwmcp_bridge_execution", False) or isinstance(vs, bridge.CheckedVS):
+        raise state.StateError("Use Vectorworks Run Script outside the MCP bridge.")
+    if not queue_guard.on_mac():
+        raise state.StateError("ConnectCAD requires a tested macOS build.")
+    home = state._path(str(home))
+    if home.resolve(strict=True) != home:
+        raise state.StateError("The stage home changed. Check the installation and stage status.")
+    queue_guard.require_current(home)
+    with queue_guard.jobs(home, exclusive=True, create=False) as jobs_fd:
+        with state.locked(home, create=False) as root:
+            package = require_runtime(bridge, RUNTIME_ID)
+            state.check_menu_cache(package, RUNTIME_ID, state.BRIDGE_VERSION, state.CIRCUIT_API)
+            setting_path, default = package / "vwmcp_home.txt", Path(bridge.DEFAULT_ROOT)
+            setting = queue_guard.setting(setting_path, default)
+            if setting[2] != home:
+                raise state.StateError("The installed home differs from the stage home. Restore the stage home setting.")
+            queue_guard.require_current(home)
+            queue_guard.require_idle(home, jobs_fd=jobs_fd)
+            record = state.ready_for_picker(root, sid, package)
+            drawing.preflight_picker(vs, record)
+            command = getattr(vs, "DoMenuTextByName", None)
+            if not callable(command):
+                raise state.StateError("The native picker command is unavailable. Check the Vectorworks installation.")
+            if queue_guard.setting(setting_path, default) != setting:
+                raise state.StateError("The installed home selection changed. Recheck the setup and stage status.")
+            try:
+                invoking = dict(record, phase="invoking")
+                state.save(root, invoking, package=package)
+                command("Make Connections from List", 0)
+                state.save(root, dict(invoking, phase="returned", returned=True), package=package)
+            except Exception as exc:
+                raise state.StateError(
+                    "The picker outcome is uncertain. Dismiss the picker if open, inspect the drawing"
+                    " and check stage status before proceeding. " + _reason(exc)
+                ) from exc
+
+
+def _writers(vs, *names):
     from . import vwmcp_bridge
 
-    if Path(vwmcp_bridge.__file__).resolve(strict=True) != package / "vwmcp_bridge.py":
-        raise state.StateError("The checked job requires its sibling Vectorworks bridge")
     if type(vs) is not vwmcp_bridge.CheckedVS:
         raise state.StateError("ConnectCAD writes require the installed bridge's CheckedVS")
     if vs._vw_dialogs is not False:
@@ -133,7 +186,7 @@ def _stage(vs, root, request, name_guard, package, records):
     }
     rows = drawing.cells(record)
     drawing.unused(vs, census, record)
-    create, set_formula = _writers(vs, package, "CreateWS", "SetWSCellFormula")
+    create, set_formula = _writers(vs, "CreateWS", "SetWSCellFormula")
     try:
         state.save(root, record)
         sheet = create(name, 4, 22)
@@ -193,7 +246,7 @@ def _cleanup(vs, root, record, name_guard, package):
     try:
         _context(vs, name_guard, record["document"], record)
         sheet = drawing.owned(vs, record)
-        delete, = _writers(vs, package, "DelObject")
+        delete, = _writers(vs, "DelObject")
     except Exception as exc:
         return _problem("refused", _reason(exc), record)
 
@@ -219,7 +272,8 @@ def dispatch(vs, home: Path, request: dict, name_guard) -> dict:
         op = _request_op(request)
         if op != "stage":
             sid = request["stage_id"]
-        package = _package()
+        bridge = importlib.import_module(".vwmcp_bridge", __package__)
+        package = require_runtime(bridge, RUNTIME_ID)
         with state.locked(home) as root:
             records = _durable_records(root, package)
             if op == "stage":

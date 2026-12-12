@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 import sys
 
-from .cc_state import valid_uuid
+from . import cc_state
+
+RUNTIME_ID = "a0444b318425ce7299f2c9512827bb94ad4cbcb88b3a97b5c978fc62ff8ebaec"
 
 
 TESTED_BUILDS = {(31, 7, 0, 1, 879357)}
@@ -80,7 +82,7 @@ def _text(value, label, *, blank=True):
 
 def _uuid(vs, handle, label):
     value = vs.GetObjectUuid(handle)
-    if not valid_uuid(value) or not _same(vs.GetObjectByUuid(value), handle):
+    if not cc_state.valid_uuid(value) or not _same(vs.GetObjectByUuid(value), handle):
         raise Unreadable("Cannot establish an exact " + label + " UUID")
     return value
 
@@ -299,7 +301,7 @@ def _devices(vs, scope):
 
 
 def _selected(vs, plugins, uuid, name):
-    if not valid_uuid(uuid):
+    if not cc_state.valid_uuid(uuid):
         raise Unreadable("Invalid selected " + name + " UUID")
     handle = vs.GetObjectByUuid(uuid)
     if _nil(handle):
@@ -391,6 +393,19 @@ def unused(vs, scan, record):
                 raise Mismatch("A selected endpoint already appears in a Circuit record")
 
 
+def preflight_picker(vs, record):
+    """Re-establish the exact drawing facts that made this stage ready."""
+    context(vs, record["document"], record)
+    census = scan(vs)
+    pins = pair(vs, census, record, record["signal"])
+    if any(record[end] != pin for end, pin in pins.items()):
+        raise Mismatch("The pinned ConnectCAD pair has changed")
+    if set(census["circuits"]) != set(record["baseline"]):
+        raise Mismatch("The Circuit UUID baseline has changed")
+    unused(vs, census, record)
+    matrix(vs, record)
+
+
 def cells(record):
     """Build the exact four ordinary worksheet rows from stage literals."""
     row = [""] * 22
@@ -407,7 +422,7 @@ def cells(record):
 def owned(vs, record):
     """Find the exact owned worksheet, or establish double absence."""
     uuid = record["worksheet_uuid"]
-    if not valid_uuid(uuid):
+    if not cc_state.valid_uuid(uuid):
         raise Unreadable("No known worksheet UUID")
     name = _text(record["worksheet_name"], "worksheet name", blank=False)
     by_uuid, by_name = vs.GetObjectByUuid(uuid), vs.GetObject(name)
@@ -420,7 +435,7 @@ def owned(vs, record):
     if not _same(by_uuid, by_name):
         raise Mismatch("The worksheet UUID and name resolve to different objects")
     read_uuid = vs.GetObjectUuid(by_uuid)
-    if not valid_uuid(read_uuid):
+    if not cc_state.valid_uuid(read_uuid):
         raise Unreadable("Unreadable worksheet UUID")
     if read_uuid != uuid or _text(vs.GetName(by_uuid), "worksheet name", blank=False) != name:
         raise Mismatch("The owned worksheet UUID or name changed")
