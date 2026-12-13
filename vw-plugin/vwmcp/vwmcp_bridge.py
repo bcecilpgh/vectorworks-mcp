@@ -38,7 +38,7 @@ from pathlib import Path
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "fe8f76a146fd7a2e1138184841ef0ed5e848d2310c469218c2b86405ae96d150"
+RUNTIME_ID = "250a6ba3465a341630199d6734c1a7edd438e5001bb1eddd4ea9511803a0346b"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"
@@ -534,9 +534,23 @@ def run_pending(root=None, vs_module=None, max_jobs=1):
             return _run_pending(root, vs_module, max_jobs, guard)
     except guard.JobsAbsent:
         return 0
+    except guard.QueueBusy:
+        _queue_busy_diagnostic()
+        return 0
     except guard.QueueError as exc:
         _queue_diagnostic(exc)
         return 0
+
+
+def _queue_busy_diagnostic():
+    # Vectorworks can surface script stderr as a modal error.
+    message = "Vectorworks MCP queue: Vectorworks queue is busy"
+    try:
+        import syslog
+
+        syslog.syslog(syslog.LOG_NOTICE, message)
+    except (ImportError, OSError):
+        print(message, file=sys.stderr)
 
 
 def _queue_diagnostic(exc):
@@ -559,6 +573,9 @@ def _run_pending(root, vs_module, max_jobs, guard=None):
             try:
                 with guard.admission(Path(root)):
                     claimed = _claim_oldest(jobs_dir)
+            except guard.QueueBusy:
+                _queue_busy_diagnostic()
+                break
             except guard.QueueError as exc:
                 _queue_diagnostic(exc)
                 break

@@ -37,6 +37,17 @@ assert client.DEFAULT_ROOT.resolve() == documents.DEFAULT_ROOT.resolve() == sand
 assert Path(vwmcp_bridge.DEFAULT_ROOT).resolve() == sandbox / "user" / ".vwmcp"
 
 
+@pytest.fixture(autouse=True)
+def offline_syslog(monkeypatch):
+    """Capture any macOS menu diagnostics without using the system log."""
+    logger = types.ModuleType("syslog")
+    logger.LOG_NOTICE = 5
+    logger.messages = []
+    logger.syslog = lambda priority, message: logger.messages.append((priority, message))
+    monkeypatch.setitem(sys.modules, "syslog", logger)
+    return logger
+
+
 @pytest.fixture
 def isolated_python(tmp_path):
     """Set process import roots explicitly for every new test Python process."""
@@ -48,9 +59,16 @@ def isolated_python(tmp_path):
     if os.name == "nt":
         env["USERPROFILE"] = env["HOME"]
     env["VWMCP_TRIGGER"] = "manual"
+    # Child Python processes also need a local substitute for the system log.
+    offline_modules = tmp_path / "offline-modules"
+    offline_modules.mkdir()
+    (offline_modules / "syslog.py").write_text(
+        "LOG_NOTICE = 5\ndef syslog(priority, message):\n    pass\n",
+        encoding="utf-8",
+    )
     # Retain the controller's offline process guard, when running through it.
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (
-        str(HOST_SOURCE), str(BRIDGE_SOURCE), env.get("PYTHONPATH", "")
+        str(offline_modules), str(HOST_SOURCE), str(BRIDGE_SOURCE), env.get("PYTHONPATH", "")
     )))
     return [str(HOST_SOURCE), str(BRIDGE_SOURCE)], env
 

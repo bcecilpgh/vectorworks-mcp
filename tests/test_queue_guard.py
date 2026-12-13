@@ -923,6 +923,12 @@ def embedded_package(tmp_path, monkeypatch):
     (directory / "vwmcp_bridge.py").write_bytes(bridge_src.read_bytes())
     monkeypatch.syspath_prepend(str(tmp_path))
 
+    class EmbeddedSys:
+        platform = "darwin"
+
+        def __getattr__(self, name):
+            return getattr(sys, name)
+
     def load(*, foreign=False):
         helper = directory / "queue_guard.py"
         if foreign:
@@ -933,8 +939,7 @@ def embedded_package(tmp_path, monkeypatch):
             helper.write_bytes(guard_src.read_bytes())
         embedded = importlib.import_module(f"{name}.vwmcp_bridge")
         sibling = importlib.import_module(f"{name}.queue_guard")
-        monkeypatch.setattr(embedded, "sys", SimpleNamespace(
-            platform="darwin", modules=sys.modules, stderr=sys.stderr))
+        monkeypatch.setattr(embedded, "sys", EmbeddedSys())
         monkeypatch.setattr(sibling, "on_mac", lambda: True)
         assert Path(embedded.__file__).read_bytes() == bridge_src.read_bytes()
         assert Path(sibling.__file__).read_bytes() == guard_src.read_bytes()
@@ -956,7 +961,7 @@ def test_embedded_bridge_rejects_helper_outside_its_package(embedded_package):
 
 
 def test_embedded_explicit_root_refusal_preserves_both_queues(
-    embedded_package, root, tmp_path, fake_vs, capsys,
+    embedded_package, root, tmp_path, fake_vs, capsys, offline_syslog,
 ):
     embedded, sibling = embedded_package()
     assert embedded._mac_queue_guard() is sibling
@@ -966,13 +971,112 @@ def test_embedded_explicit_root_refusal_preserves_both_queues(
     write_job(configured, "configured", "vs.calls.append('configured')", check=False)
     write_job(alternate, "alternate", "vs.calls.append('alternate')", check=False)
     assert embedded.run_pending(root=alternate, vs_module=fake_vs) == 0
-    assert "differs from the installed setting" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "differs from the installed setting" in captured.err
+    assert offline_syslog.messages == []
     assert fake_vs.calls == []
     assert not (configured / "results").exists() and not (alternate / "results").exists()
     assert [p.name for p in (configured / "jobs").iterdir()] == ["configured.json"]
     assert [p.name for p in (alternate / "jobs").iterdir()] == ["alternate.json"]
     assert embedded.run_pending(root=configured, vs_module=fake_vs) == 1
     assert fake_vs.calls == ["configured"]
+
+
+@pytest.fixture
+def queued_embedded_menu(embedded_package, root, monkeypatch):
+    embedded, guard = embedded_package()
+    assert embedded._mac_queue_guard() is guard
+    Path(embedded.HOME_FILE).write_text(str(root) + "\n")
+    write_job(root, "queued", "raise AssertionError('refused job ran')", check=False)
+
+    def unexpected_claim(*args, **kwargs):
+        pytest.fail("refused menu attempted a queue claim")
+
+    class NoVectorworks:
+        def __getattr__(self, name):
+            pytest.fail("refused menu attempted vs." + name)
+
+    monkeypatch.setattr(embedded, "_claim_oldest", unexpected_claim)
+    return embedded, guard, root / "jobs" / "queued.json", NoVectorworks()
+
+
+@pytest.mark.parametrize("lock", ["jobs", "admission"])
+def test_embedded_menu_logs_busy_without_script_output(
+    queued_embedded_menu, root, capfd, offline_syslog, lock,
+):
+    embedded, guard, pending, vs = queued_embedded_menu
+    original = pending.read_bytes()
+    lease = guard.jobs(root, exclusive=True) if lock == "jobs" else guard.admission(root)
+
+    with lease:
+        assert embedded.run_pending(vs_module=vs) == 0
+
+    assert capfd.readouterr() == ("", "")
+    assert offline_syslog.messages == [
+        (offline_syslog.LOG_NOTICE, "Vectorworks MCP queue: Vectorworks queue is busy"),
+    ]
+    assert list(pending.parent.iterdir()) == [pending]
+    assert pending.read_bytes() == original
+    results = root / "results"
+    if lock == "jobs":
+        assert not results.exists()
+    else:
+        assert list(results.iterdir()) == []
+
+
+@pytest.mark.parametrize("logger", ["available", "missing-module", "unavailable-sink", "programming-error"])
+def test_embedded_menu_busy_logger_options(
+    queued_embedded_menu, capfd, offline_syslog, monkeypatch, logger,
+):
+    embedded, guard, pending, vs = queued_embedded_menu
+    original = pending.read_bytes()
+    message = "Vectorworks MCP queue: Vectorworks queue is busy"
+
+    def refuse(*args, **kwargs):
+        raise guard.QueueBusy("busy details from a private path")
+
+    monkeypatch.setattr(guard, "sender", refuse)
+    if logger == "missing-module":
+        monkeypatch.setitem(sys.modules, "syslog", None)
+    elif logger in {"unavailable-sink", "programming-error"}:
+        def fail(*args):
+            if logger == "unavailable-sink":
+                raise OSError("logging unavailable")
+            raise RuntimeError("unexpected logging bug")
+
+        monkeypatch.setattr(offline_syslog, "syslog", fail)
+
+    if logger == "programming-error":
+        with pytest.raises(RuntimeError, match="unexpected logging bug"):
+            embedded.run_pending(vs_module=vs)
+        assert capfd.readouterr() == ("", "")
+    else:
+        assert embedded.run_pending(vs_module=vs) == 0
+        if logger == "available":
+            assert capfd.readouterr() == ("", "")
+            assert offline_syslog.messages == [(offline_syslog.LOG_NOTICE, message)]
+        else:
+            assert capfd.readouterr() == ("", message + "\n")
+    assert pending.read_bytes() == original
+
+
+def test_embedded_menu_keeps_nonbusy_admission_diagnostic(
+    queued_embedded_menu, capfd, offline_syslog, monkeypatch,
+):
+    embedded, guard, pending, vs = queued_embedded_menu
+    original = pending.read_bytes()
+
+    def refuse(path):
+        raise guard.QueueError("Cannot lock queue directory: permission denied")
+
+    monkeypatch.setattr(guard, "admission", refuse)
+    assert embedded.run_pending(vs_module=vs) == 0
+    assert capfd.readouterr() == (
+        "", "Vectorworks MCP queue: Cannot lock queue directory: permission denied\n",
+    )
+    assert offline_syslog.messages == []
+    assert pending.read_bytes() == original
 
 
 def test_idle_distinguishes_missing_results_from_missing_jobs(guard, root):
