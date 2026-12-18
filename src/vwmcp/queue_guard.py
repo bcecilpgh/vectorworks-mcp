@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
+RUNTIME_ID = "26363df8c71dd101bc23f944683040400befe8d574a9227506ebba8ba21e863b"
 
 
 class QueueError(RuntimeError):
@@ -80,12 +80,19 @@ def jobs(home: Path, exclusive=False, create=True):
 
 
 @contextmanager
-def admission(home: Path):
-    """Serialize circuit idle inspection and publication with menu claims."""
+def admission(home: Path, *, exclusive=True, canonical=False):
+    """Exclude ordinary publishes and menu claims during circuit admission."""
     if not on_mac():
         yield
         return
-    with _lock_directory(_canonical_home(home), True):
+    if exclusive or canonical:
+        path = _canonical_home(home)
+    else:
+        try:
+            path = Path(home).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise QueueError("Cannot resolve queue home %s: %s" % (home, exc)) from exc
+    with _lock_directory(path, exclusive):
         yield
 
 
@@ -196,6 +203,10 @@ def setting(target: Path, default: Path) -> tuple:
             raw = stream.read()
             if _snapshot(os.fstat(stream.fileno())) != _snapshot(opened):
                 raise QueueError("Queue home setting changed while reading: %s" % target)
+            home = parse_home(raw)
+            current = target.lstat()
+            if not stat.S_ISREG(current.st_mode) or _snapshot(current) != _snapshot(opened):
+                raise QueueError("Queue home setting changed while reading: %s" % target)
     except OSError as exc:
         raise QueueError("Cannot read queue home setting %s: %s" % (target, exc)) from exc
-    return True, raw, parse_home(raw)
+    return True, raw, home

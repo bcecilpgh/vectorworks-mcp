@@ -318,6 +318,8 @@ def alert(message):
 raw.AlrtDialog = alert
 def menu(*args):
     calls.append(args)
+    if mode == "menu-exception":
+        raise OSError("menu failed after entry")
     if mode == "process-in-menu":
         print(json.dumps(calls), flush=True)
         os._exit(73)
@@ -418,6 +420,19 @@ def test_visible_refusal(picker, isolated_python, tmp_path):
     assert "ready" in refused_alerts[0]
     assert result["launches"] == [True, True]
     assert p.record(p.sid)["phase"] == "returned"
+
+
+def test_visible_uncertainty_after_native_menu_exception(picker, isolated_python):
+    p = picker
+    result = _native_process(p, isolated_python, p.path, "menu-exception")
+    assert result["calls"] == [["Make Connections from List", 0]]
+    alert, = result["alerts"]
+    assert alert.startswith("The picker outcome is uncertain.")
+    assert "menu failed after entry" in alert
+    assert p.record(p.sid)["phase"] == "invoking"
+    rerun = _native_process(p, isolated_python, p.path, "menu-exception")
+    assert rerun["calls"] == []
+    assert rerun["alerts"][0].startswith("ConnectCAD picker refused: The stage is no longer ready")
 
 
 def test_copied_script_after_cleanup(picker, isolated_python, tmp_path):

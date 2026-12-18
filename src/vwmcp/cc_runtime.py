@@ -7,11 +7,15 @@ from uuid import uuid4
 
 from . import cc_drawing as drawing, cc_state as state, queue_guard
 
-RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
+RUNTIME_ID = "26363df8c71dd101bc23f944683040400befe8d574a9227506ebba8ba21e863b"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
 _CLEANUP_PHASES = {"preparing", "ready", "verified", "no_change", "cleaning"}
+
+
+class PickerUncertain(state.StateError):
+    """The consumption or completion of a native invocation is uncertain."""
 
 
 def _request_op(request):
@@ -100,7 +104,7 @@ def launch(vs, bridge, home: Path, sid: str) -> None:
                 command("Make Connections from List", 0)
                 state.save(root, dict(invoking, phase="returned", returned=True), package=package)
             except Exception as exc:
-                raise state.StateError(
+                raise PickerUncertain(
                     "The picker outcome is uncertain. Dismiss the picker if open, inspect the drawing"
                     " and check stage status before proceeding. " + _reason(exc)
                 ) from exc
@@ -175,6 +179,9 @@ def _stage(vs, root, request, name_guard, package, records):
     ids, signal = request["pair"], request["signal"]
     for existing in records:
         if drawing.same_document(existing["document"], pins["document"]):
+            if existing["document"]["name"] != pins["document"]["name"]:
+                return _problem("stage_busy", "The same saved file has a stage under a different drawing name",
+                                existing)
             if signal == existing["signal"] and _same_pair(existing, ids):
                 return state.view(root.parent, existing)
             return _problem("stage_busy", "The saved drawing already has a ConnectCAD stage", existing)

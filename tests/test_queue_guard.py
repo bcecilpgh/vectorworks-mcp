@@ -291,6 +291,85 @@ else:
         "6 * 7", circuit=True)["value"] == 42
 
 
+@pytest.mark.parametrize(("first_circuit", "second_circuit"), [(True, False), (False, True), (False, False)])
+def test_publish_admission_shared_for_ordinary_jobs(guard, root, monkeypatch, first_circuit, second_circuit):
+    entered, release = threading.Event(), threading.Event()
+    settled = []
+    first = Bridge(root, trigger=lambda: pytest.fail("unexpected first trigger"))
+    second = Bridge(root, trigger=lambda: pytest.fail("unexpected second trigger"))
+    publish = first._publish
+
+    def pause(*args):
+        entered.set()
+        assert release.wait(5)
+        return publish(*args)
+
+    monkeypatch.setattr(first, "_publish", pause)
+    monkeypatch.setattr(Bridge, "_await_result", lambda *args: {"ok": True})
+
+    def first_sender():
+        try:
+            settled.append(first.run("1", circuit=first_circuit))
+        except BaseException as exc:
+            settled.append(exc)
+
+    worker = threading.Thread(target=first_sender)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        if first_circuit or second_circuit:
+            with pytest.raises(BridgeBusy, match="busy") as busy:
+                second.run("2", circuit=second_circuit)
+            assert busy.value.never_ran
+            assert list(first.jobs.iterdir()) == []
+        else:
+            assert second.run("2") == {"ok": True}
+            published, = first.jobs.iterdir()
+            assert published.suffix == ".json"
+    finally:
+        release.set()
+        worker.join(5)
+    assert settled == [{"ok": True}]
+    assert len(list(first.jobs.glob("*.json"))) == (1 if first_circuit or second_circuit else 2)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_menu_claim_shares_ordinary_publication_but_excludes_circuit_admission(
+        guard, root, fake_vs, tmp_path, monkeypatch, configured):
+    setting = tmp_path / "vwmcp_home.txt"
+    setting.write_text(str(root) + "\n")
+    _settings(monkeypatch, setting, root)
+    write_job(root, "older", "vs.calls.append('older')")
+    sender = Bridge(root, trigger=lambda: pytest.fail("unexpected trigger"))
+    publish = sender._publish
+    claims = []
+
+    def claim():
+        return menu.run_pending(None if configured else root, vs_module=fake_vs)
+
+    def during_publication(*args):
+        claims.append(claim())
+        return publish(*args)
+
+    monkeypatch.setattr(sender, "_publish", during_publication)
+    monkeypatch.setattr(sender, "_await_result", lambda *args: {"ok": True})
+    with guard.jobs(root), guard.admission(root):
+        assert claim() == 0
+        assert (root / "jobs/older.json").exists() and fake_vs.calls == []
+    assert sender.run("vs.calls.append('newer')") == {"ok": True}
+    assert claims == [1] and fake_vs.calls == ["older"]
+    assert claim() == 1 and fake_vs.calls == ["older", "newer"]
+
+
+def test_menu_claim_keeps_explicit_root_validation(guard, root, fake_vs):
+    write_job(root, "queued", "vs.calls.append('ran')")
+    ambiguous = root / ".." / root.name
+    assert menu.run_pending(ambiguous, vs_module=fake_vs) == 0
+    assert (root / "jobs/queued.json").exists() and fake_vs.calls == []
+    assert menu.run_pending(root, vs_module=fake_vs) == 1
+    assert fake_vs.calls == ["ran"]
+
+
 def test_mac_housekeeping_preserves_temporary_evidence(guard, root):
     client = Bridge(root, trigger=lambda: None)
     for folder in (client.jobs, client.results):
@@ -844,6 +923,32 @@ def test_setting_refuses_in_place_change_during_read(guard, root, tmp_path, monk
     assert guard.setting(target, root) == (True, raw + b"\n", root)
 
 
+def test_setting_refuses_replacement_at_end_of_read(guard, root, tmp_path, monkeypatch):
+    target = tmp_path / "vwmcp_home.txt"
+    replacement = tmp_path / "replacement"
+    new_home = tmp_path / "other"
+    target.write_bytes(os.fsencode(root))
+    replacement.write_bytes(os.fsencode(new_home))
+    original = target.stat().st_ino
+    fstat = os.fstat
+    reads = []
+
+    def replace_after_fstat(fd):
+        info = fstat(fd)
+        if info.st_ino == original:
+            reads.append(info)
+            if len(reads) == 2:
+                os.replace(replacement, target)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", replace_after_fstat)
+        with pytest.raises(guard.QueueError, match="changed while reading"):
+            guard.setting(target, root)
+    assert len(reads) == 2
+    assert guard.setting(target, root)[2] == new_home
+
+
 @pytest.mark.parametrize("invalid", ["relative", "dotdot", "double-root", "newline", "tab"])
 def test_parse_home_rejects_ambiguous_path(guard, root, tmp_path, invalid):
     payloads = {
@@ -1067,7 +1172,7 @@ def test_embedded_menu_keeps_nonbusy_admission_diagnostic(
     embedded, guard, pending, vs = queued_embedded_menu
     original = pending.read_bytes()
 
-    def refuse(path):
+    def refuse(path, *, exclusive, canonical):
         raise guard.QueueError("Cannot lock queue directory: permission denied")
 
     monkeypatch.setattr(guard, "admission", refuse)

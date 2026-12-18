@@ -38,7 +38,7 @@ from pathlib import Path
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
+RUNTIME_ID = "26363df8c71dd101bc23f944683040400befe8d574a9227506ebba8ba21e863b"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"
@@ -571,7 +571,7 @@ def _run_pending(root, vs_module, max_jobs, guard=None):
             claimed = _claim_oldest(jobs_dir)
         else:
             try:
-                with guard.admission(Path(root)):
+                with guard.admission(Path(root), exclusive=False, canonical=True):
                     claimed = _claim_oldest(jobs_dir)
             except guard.QueueBusy:
                 _queue_busy_diagnostic()

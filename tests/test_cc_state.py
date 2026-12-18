@@ -471,7 +471,7 @@ def test_script_bytes_frozen():
     ast.parse(Path(state.__file__).read_text(), feature_version=(3, 9))
     assert data.count(state.RUNTIME_ID) == 1
     template = data.replace(state.RUNTIME_ID, "0" * 64)
-    assert hashlib.sha256(template.encode()).hexdigest() == "e55e2f5256677f37f4ea680428bc2842f50883bb60fe9f196d230ddb1e2b03fa"
+    assert hashlib.sha256(template.encode()).hexdigest() == "9f1da55137b971ba35484faaffb3ffaedfd717a41edfdb4be95a4d9fe3e604d0"
     assert "launch(" in data and "Run Script" in data
 
 
@@ -648,6 +648,103 @@ def test_visible_replace(sample, monkeypatch):
         assert child(home, "normal") == ["busy", []]
     assert events.index("directory synced") < events.index("reread") < events.index("accepted")
 
+
+
+def test_snapshot_reports_pending_write_only_during_contention(sample, monkeypatch):
+    home, record = sample
+    with state.locked(home) as root:
+        ready = put_ready(root, home, record)
+    stage = root / SID
+    replace = os.replace
+    calls = []
+
+    def pause_before_replace(src, dst, **kwargs):
+        if dst == "stage.json":
+            calls.append(src)
+            assert (stage / src).is_file()
+            with pytest.raises(state.StateBusy, match="busy"):
+                state.snapshot(home, SID)
+        replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", pause_before_replace)
+    with state.locked(home) as root:
+        assert state.snapshot(home, SID) == ready
+        state.save(root, dict(ready, phase="invoking"))
+    pending, = calls
+    (stage / pending).touch(mode=0o600)
+    with pytest.raises(state.StateError, match="Unexpected files") as failure:
+        state.snapshot(home, SID)
+    assert not isinstance(failure.value, state.StateBusy)
+
+
+def test_snapshot_keeps_unrelated_malformed_data_invalid(sample):
+    home, record = sample
+    with state.locked(home) as root:
+        put_ready(root, home, record)
+        stage = root / SID
+        (stage / "stage.json").write_text("{")
+        with pytest.raises(state.StateError, match="Unreadable stage JSON") as invalid:
+            state.snapshot(home, SID)
+        assert not isinstance(invalid.value, state.StateBusy)
+        (stage / "anything.tmp").touch(mode=0o600)
+        with pytest.raises(state.StateError, match="Unexpected files") as debris:
+            state.snapshot(home, SID)
+        assert not isinstance(debris.value, state.StateBusy)
+
+
+def test_ready_projection_detects_completed_phase_transition(sample):
+    home, record = sample
+    with state.locked(home) as root:
+        ready = put_ready(root, home, record)
+        state.save(root, dict(ready, phase="invoking"))
+        state.save(root, dict(ready, phase="returned", returned=True))
+    with pytest.raises(state.StateBusy, match="changed before display"):
+        state.view(home, ready)
+
+
+def test_ready_projection_detects_completed_retirement(sample):
+    home, record = sample
+    with state.locked(home) as root:
+        ready = put_ready(root, home, record)
+        state.save(root, dict(ready, phase="cleaning"))
+        state.retire(root, SID)
+    with pytest.raises(state.StateBusy, match="changed before display"):
+        state.view(home, ready)
+
+
+@pytest.mark.parametrize("replacement", ["transition", "retired", "malformed"])
+def test_snapshot_conflict_after_writer_releases(sample, monkeypatch, replacement):
+    home, record = sample
+    with state.locked(home) as root:
+        ready = put_ready(root, home, record)
+    leaf = state._leaf_entry
+    changed = []
+
+    def observe_then_replace(fd, name):
+        entry = leaf(fd, name)
+        if name == "stage.json" and not changed:
+            changed.append(name)
+            with state.locked(home) as root:
+                if replacement == "retired":
+                    state.save(root, dict(ready, phase="cleaning"))
+                    state.retire(root, SID)
+                else:
+                    state.save(root, dict(ready, phase="invoking"))
+                    if replacement == "malformed":
+                        (root / SID / name).write_text("{")
+        return entry
+
+    monkeypatch.setattr(state, "_leaf_entry", observe_then_replace)
+    if replacement == "transition":
+        with pytest.raises(state.StateBusy, match="changed"):
+            state.snapshot(home, SID)
+    elif replacement == "retired":
+        assert state.snapshot(home, SID) is None
+    else:
+        with pytest.raises(state.StateError, match="Unreadable stage JSON") as failure:
+            state.snapshot(home, SID)
+        assert not isinstance(failure.value, state.StateBusy)
+    assert changed == ["stage.json"]
 
 
 def test_changed_membership_during_directory_sync(sample, monkeypatch):

@@ -222,9 +222,8 @@ class Bridge:
         circuit: require an idle queue before publishing a ConnectCAD job."""
         timeout = self.timeout if timeout is None else timeout
         with self._lock, self._jobs() as jobs_fd:
-            admit = circuit and queue_guard.on_mac()
-            with queue_guard.admission(self.root) if admit else contextlib.nullcontext():
-                if admit:
+            with queue_guard.admission(self.root, exclusive=circuit):
+                if circuit and queue_guard.on_mac():
                     queue_guard.require_idle(self.root, jobs_fd=jobs_fd)
                 if time.time() - self._housekept > 600:
                     with contextlib.suppress(OSError):

@@ -12,7 +12,7 @@ from uuid import RFC_4122, UUID, uuid4
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
+RUNTIME_ID = "26363df8c71dd101bc23f944683040400befe8d574a9227506ebba8ba21e863b"
 
 _ROOT = "connectcad-live"
 _RECORD = "stage.json"
@@ -56,7 +56,11 @@ class StateError(ValueError):
 
 
 class StateBusy(StateError):
-    """Another process holds exclusive access to the stage root."""
+    """A stage operation is in progress or changed the observed phase."""
+
+
+class _SnapshotConflict(StateError):
+    """An inconsistency also produced by an in-progress stage write."""
 
 
 def _require(condition, problem):
@@ -308,19 +312,32 @@ def _read_leaf(fd, name, limit=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        _require(_identity(opened) == identity[:2] and stat.S_ISREG(opened.st_mode) and
-                 opened.st_nlink == 1, "Unsafe opened stage file: " + name)
+        _require(stat.S_ISREG(opened.st_mode) and opened.st_nlink <= 1,
+                 "Unsafe opened stage file: " + name)
         _private(opened, 0o600)
+        if _identity(opened) != identity[:2] or opened.st_nlink == 0:
+            raise _SnapshotConflict("Stage file changed while opening: " + name)
         data = stream.read() if limit is None else stream.read(limit + 1)
         _require(limit is None or len(data) <= limit, "Stage script is too large")
-        _require(_leaf_entry(fd, name) == identity, "Stage file changed while reading: " + name)
+        if _leaf_entry(fd, name) != identity:
+            raise _SnapshotConflict("Stage file changed while reading: " + name)
     return data, identity
 
 
+def _write_temporary(name):
+    return re.fullmatch(r"\.pending-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", name) is not None
+
+
 def _check_entries(fd, files):
-    _require(set(os.listdir(fd)) == set(files), "Unexpected or changed files in ConnectCAD stage")
+    changed = set(os.listdir(fd)) ^ files.keys()
+    if changed:
+        problem = "Unexpected or changed files in ConnectCAD stage"
+        if all(name in (_RECORD, _PICKER) or _write_temporary(name) for name in changed):
+            raise _SnapshotConflict(problem)
+        raise StateError(problem)
     for name, original in files.items():
-        _require(_leaf_entry(fd, name) == original, "ConnectCAD stage file changed: " + name)
+        if _leaf_entry(fd, name) != original:
+            raise _SnapshotConflict("ConnectCAD stage file changed: " + name)
 
 
 class _Observation(NamedTuple):
@@ -330,11 +347,22 @@ class _Observation(NamedTuple):
     files: dict
 
 
-def _read_stage(root, stage, sid, package=None, *, allow_empty=False):
+def _read_stage(root, stage, sid, package=None, *, allow_empty=False, recover_pending=False):
     names = set(os.listdir(stage))
     if allow_empty and not names:
         return None
-    _require(names <= {_RECORD, _PICKER}, "Unexpected files in ConnectCAD stage")
+    extra = names - {_RECORD, _PICKER}
+    files = {}
+    if recover_pending:
+        _require(len(extra) == 1 and all(_write_temporary(name) for name in extra),
+                 "Expected one interrupted stage publication")
+        pending, = extra
+        files[pending] = _leaf_entry(stage, pending)
+    elif extra:
+        problem = "Unexpected files in ConnectCAD stage"
+        if all(_write_temporary(name) for name in extra):
+            raise _SnapshotConflict(problem)
+        raise StateError(problem)
     _require(_RECORD in names, "Stage record is missing")
     data, record_id = _read_leaf(stage, _RECORD)
     try:
@@ -342,7 +370,7 @@ def _read_stage(root, stage, sid, package=None, *, allow_empty=False):
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise StateError("Unreadable stage JSON") from exc
     _validate(record, sid)
-    files = {_RECORD: record_id}
+    files[_RECORD] = record_id
     picker = None
     if _PICKER in names:
         picker, files[_PICKER] = _read_leaf(stage, _PICKER, _SCRIPT_LIMIT)
@@ -386,9 +414,49 @@ def snapshot(home: Path, sid: str) -> Optional[dict]:
             stage = stack.enter_context(_directory(fd, sid, 0o700))
         except FileNotFoundError:
             return None
-        if not os.listdir(stage):
-            return None
-        return _read_stage(root, stage, sid).record
+        try:
+            observed = _read_stage(root, stage, sid, allow_empty=True)
+        except (FileNotFoundError, _SnapshotConflict) as exc:
+            if _writer_active(root, parent, fd):
+                raise StateBusy("ConnectCAD stage storage is busy") from exc
+            # A writer can finish before the probe. Inspect this stage under
+            # the shared lock so persistent damage still surfaces as invalid.
+            try:
+                _directory_entry(fd, sid, stage, 0o700)
+            except FileNotFoundError:
+                _root_entry(root, parent, fd)
+                return None
+            _read_stage(root, stage, sid)
+            raise StateBusy("ConnectCAD stage changed during observation") from exc
+        return None if observed is None else observed.record
+
+
+def _writer_active(root, parent, fd):
+    from fcntl import LOCK_NB, LOCK_SH, flock
+
+    # Snapshot readers still accept a coherent view during the picker. Probe
+    # only after a conflicting observation, using this read's root descriptor.
+    _root_entry(root, parent, fd)
+    try:
+        flock(fd, LOCK_SH | LOCK_NB)
+    except BlockingIOError:
+        return True
+    _root_entry(root, parent, fd)
+    return False
+
+
+def preparing_recovery(home: Path, sid: str) -> dict:
+    """Read committed preparation metadata for manual inspection after a write failure."""
+    _sid(sid)
+    root = _path(os.fspath(home)) / _ROOT
+    with _home(home) as parent, _directory(parent, _ROOT, 0o700) as fd:
+        _require(not _writer_active(root, parent, fd), "ConnectCAD stage storage is busy")
+        with _directory(fd, sid, 0o700) as stage:
+            observed = _read_stage(root, stage, sid, recover_pending=True)
+            _require(observed.record["phase"] == "preparing", "Expected a preparing stage")
+            _directory_entry(fd, sid, stage, 0o700)
+            _root_entry(root, parent, fd)
+            return observed.record
 
 
 def records(root: Path, *, package: Optional[Path] = None, drain_target: Optional[str] = None) -> list:
@@ -538,7 +606,11 @@ def view(home, record) -> dict:
     if record["circuit_uuid"] is not None:
         result["historical_circuit_uuid"] = record["circuit_uuid"]
     if phase == "ready":
-        _require(snapshot(home, sid) == record, "Ready stage changed before display")
+        current = snapshot(home, sid)
+        if (current is None or (current["phase"] not in ("preparing", "ready")
+                and all(current[key] == record[key] for key in _PINS | {"worksheet_uuid"}))):
+            raise StateBusy("Ready stage changed before display")
+        _require(current == record, "Ready stage changed before display")
         result["picker_script"] = str(Path(home) / _ROOT / sid / _PICKER)
     return result
 
@@ -722,13 +794,19 @@ def _run(home, sid, package, runtime_id, version, api):
             bridge = importlib.import_module(".vwmcp_bridge", name)
             runtime = importlib.import_module(".cc_runtime", name)
             check_loaded(bridge, directory, "vwmcp_bridge.py", runtime_id, version, api, _INSTALL_ACTION)
-            runtime.launch(vs, bridge, Path(home), sid)
+            try:
+                runtime.launch(vs, bridge, Path(home), sid)
+            except runtime.PickerUncertain as exc:
+                message = str(exc)
+            else:
+                return
         finally:
             for key in tuple(sys.modules):
                 if key == name or key.startswith(name + "."):
                     del sys.modules[key]
     except Exception as exc:
-        vs.AlrtDialog("ConnectCAD picker refused: " + (str(exc) or type(exc).__name__)
-                      + "\\nCheck the ConnectCAD stage status before proceeding.")
+        message = ("ConnectCAD picker refused: " + (str(exc) or type(exc).__name__)
+                   + "\\nCheck the ConnectCAD stage status before proceeding.")
+    vs.AlrtDialog(message)
 
 """

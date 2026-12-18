@@ -292,6 +292,21 @@ def test_canonical_single_ownership(job, monkeypatch):
     assert job.record(second["stage_id"])["phase"] == job.record(sid)["phase"] == "ready"
 
 
+def test_same_file_with_different_title_is_stage_conflict(job, monkeypatch):
+    sid = job.stage()
+    alias = job.raw.path.with_name("Different Title.vwx")
+    os.link(job.raw.path, alias)
+    monkeypatch.setattr(job.raw, "name", alias.name)
+    monkeypatch.setattr(job.raw, "reported_path", str(alias))
+    writes = job.writes.copy()
+    result = job.run(dict(job.request, document={"name": alias.name, "path": str(alias)}))
+    assert result["status"] == "stage_busy", result
+    assert result["stage_id"] == sid
+    assert result["phase"] == "ready"
+    assert "different drawing name" in result["error"]
+    assert "picker_script" not in result and job.writes == writes
+
+
 def test_reserved_name_conflict(job, monkeypatch):
     sid = "84185203c9d34119b2114089bf62fa56"
     monkeypatch.setattr(job.runtime, "uuid4", lambda: SimpleNamespace(hex=sid))
