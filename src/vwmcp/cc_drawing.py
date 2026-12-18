@@ -7,7 +7,7 @@ import sys
 
 from . import cc_state
 
-RUNTIME_ID = "250a6ba3465a341630199d6734c1a7edd438e5001bb1eddd4ea9511803a0346b"
+RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
 
 
 TESTED_BUILDS = {(31, 7, 0, 1, 879357)}
@@ -245,6 +245,13 @@ def _profile_members(vs, group):
         _object_type(vs, member)
         if not _same(vs.GetParent(member), group):
             raise Unreadable("Expected a direct member of the Device profile")
+        if not members:
+            try:
+                has_previous = not _nil(vs.PrevObj(member))
+            except Exception as exc:
+                raise Unreadable("Cannot read the predecessor of the first Device profile member") from exc
+            if has_previous:
+                raise Unreadable("The first Device profile member has a preceding object")
         members.append(member)
 
     shallow_first = vs.FInGroup(group)

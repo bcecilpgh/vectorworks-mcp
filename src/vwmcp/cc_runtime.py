@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import cc_drawing as drawing, cc_state as state, queue_guard
 
-RUNTIME_ID = "250a6ba3465a341630199d6734c1a7edd438e5001bb1eddd4ea9511803a0346b"
+RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
@@ -79,7 +79,13 @@ def launch(vs, bridge, home: Path, sid: str) -> None:
                 raise state.StateError("The installed home differs from the stage home. Restore the stage home setting.")
             queue_guard.require_current(home)
             queue_guard.require_idle(home, jobs_fd=jobs_fd)
-            record = state.ready_for_picker(root, sid, package)
+            state._sid(sid)
+            records = _durable_records(root, package)
+            record = next((item for item in records if item["stage_id"] == sid), None)
+            if record is None:
+                raise state.StateError("Unknown stage")
+            if record["phase"] != "ready":
+                raise state.StateError("The stage is no longer ready")
             drawing.preflight_picker(vs, record)
             command = getattr(vs, "DoMenuTextByName", None)
             if not callable(command):
@@ -151,8 +157,8 @@ def _context(vs, name_guard, document, pin=None):
     return drawing.context(vs, document, pin)
 
 
-def _durable_records(root, package):
-    records = state.records(root, package=package)
+def _durable_records(root, package, *, drain_target=None):
+    records = state.records(root, package=package, drain_target=drain_target)
     for index, record in enumerate(records):
         if any(drawing.same_document(record["document"], earlier["document"])
                for earlier in records[:index]):
@@ -279,7 +285,7 @@ def dispatch(vs, home: Path, request: dict, name_guard) -> dict:
         bridge = importlib.import_module(".vwmcp_bridge", __package__)
         package = require_runtime(bridge, RUNTIME_ID)
         with state.locked(home) as root:
-            records = _durable_records(root, package)
+            records = _durable_records(root, package, drain_target=sid)
             if op == "stage":
                 return _stage(vs, root, request, name_guard, package, records)
             record = next((item for item in records if item["stage_id"] == sid), None)

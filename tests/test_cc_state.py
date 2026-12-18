@@ -428,6 +428,24 @@ def test_worksheet_ownership_is_immutable_into_ready(sample):
         assert state.records(root) == [ready]
 
 
+@pytest.mark.parametrize("phase", ("preparing", "ready", "invoking", "returned",
+                                  "checking", "verified", "no_change", "cleaning"))
+def test_snapshot_rejects_unexpected_stage_reason(sample, phase):
+    home, record = sample
+    with state.locked(home) as root:
+        ready = put_ready(root, home, record)
+        path = root / SID / "stage.json"
+        value = dict(ready, phase=phase,
+                     returned=phase in ("returned", "no_change"),
+                     circuit_uuid=UUIDS[8] if phase == "verified" else None)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        assert state.snapshot(home, SID) == value
+        value["error"] = "verification failed"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        with pytest.raises(state.StateError, match="Unexpected stage reason"):
+            state.snapshot(home, SID)
+
+
 @pytest.mark.parametrize("normal_return", [False, True])
 def test_no_change_requires_return(sample, normal_return):
     home, record = sample
@@ -666,7 +684,7 @@ def test_change_between_reads(sample, monkeypatch, same_bytes):
         old = stage / "stage.json"
         replacement = json.loads(old.read_text())
         if not same_bytes:
-            replacement["error"] = "changed"
+            replacement["worksheet_uuid"] = UUIDS[7]
         temporary = home / "swap"
         temporary.write_bytes(old.read_bytes() if same_bytes else json.dumps(replacement).encode())
         temporary.chmod(0o600)

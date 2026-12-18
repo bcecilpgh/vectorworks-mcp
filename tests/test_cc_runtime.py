@@ -246,7 +246,7 @@ def test_name_guard_short_circuit(job, monkeypatch, operation, value):
     assert job.writes == before
 
 
-def test_canonical_single_ownership(job):
+def test_canonical_single_ownership(job, monkeypatch):
     sid = job.stage()
     alias = job.raw.path.parent / "subdirectory"
     alias.mkdir()
@@ -275,6 +275,21 @@ def test_canonical_single_ownership(job):
     assert result["status"] == "refused" and job.writes == writes
     result = job.run("cleanup", sid)
     assert result["status"] == "refused" and job.writes == writes
+
+    guard = importlib.import_module(job.name + ".queue_guard")
+    monkeypatch.setattr(guard, "on_mac", lambda: True)
+    for name in tuple(sys.modules):
+        if name == "vwmcp_bridge" or name == "vwmcp" or name.startswith("vwmcp."):
+            monkeypatch.delitem(sys.modules, name)
+    (job.home / "jobs").mkdir()
+    (job.package / "vwmcp_home.txt").write_text(str(job.home) + "\n", encoding="utf-8")
+    job.raw.reported_path = str(alternate)
+    menus = []
+    job.raw.DoMenuTextByName = lambda *args: menus.append(args)
+    with pytest.raises(job.state.StateError, match="Multiple ConnectCAD stages"):
+        job.runtime.launch(job.raw, job.bridge, job.home, second["stage_id"])
+    assert menus == [] and job.writes == writes
+    assert job.record(second["stage_id"])["phase"] == job.record(sid)["phase"] == "ready"
 
 
 def test_reserved_name_conflict(job, monkeypatch):
@@ -775,6 +790,135 @@ def test_cleanup_refuses_unexpected_files_before_delete(job):
     result = job.run("cleanup", sid)
     assert result["status"] == "refused"
     assert job.deleted == [] and (entry / "unrelated.txt").read_text() == "keep me"
+
+
+def test_drain_live_stage_past_interrupted_retirement(job, monkeypatch):
+    sid = job.stage()
+    job.invoke(sid, returned=True)
+    first_path = job.raw.reported_path
+    other = job.raw.path.parent / "other"
+    other.mkdir()
+    alternate = other / job.raw.name
+    alternate.touch()
+    job.raw.reported_path = str(alternate)
+    request = dict(job.request, document={"name": job.raw.name, "path": str(alternate)})
+    second = job.run(request)
+    assert second["status"] == "ready", second
+    other_sid = second["stage_id"]
+    directory = job.home / "connectcad-live" / other_sid
+    unlink = os.unlink
+
+    def interrupt_after_record_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == "stage.json":
+            raise OSError("interrupted after record unlink")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", interrupt_after_record_unlink)
+        result = job.run("cleanup", other_sid)
+    assert result["status"] == "incomplete" and "interrupted after record unlink" in result["error"]
+    assert directory.is_dir() and not list(directory.iterdir())
+    assert job.record(other_sid) is None
+
+    job.raw.reported_path = first_path
+    with job.state.locked(job.home) as root:
+        with pytest.raises(job.state.StateError, match="record is missing"):
+            job.state.records(root)
+    reads = []
+    for action, target in (("verify", other_sid), ("cleanup", other_sid),
+                           ("cleanup", "84185203c9d34119b2114089bf62fa56"), (None, None)):
+        result = job.run(action, target, guard=lambda *_: reads.append(True))
+        assert result["status"] == "refused" and "record is missing" in result["error"]
+    assert reads == []
+
+    attached = job.attach(sid)
+    final_uuid = job.raw.GetObjectUuid(attached)
+    verified = job.run("verify", sid)
+    assert verified["status"] == "verified" and verified["circuit_uuid"] == final_uuid, verified
+    assert job.run("cleanup", sid)["status"] == "cleaned"
+    assert job.record(sid) is None and directory.is_dir() and not list(directory.iterdir())
+    assert {job.original, attached} <= job.raw.objects.keys()
+
+
+@pytest.mark.parametrize(("fault", "reason"), (
+    ("debris", "Unexpected files"), ("malformed", "Unreadable stage JSON"),
+    ("private", "owner-private"), ("unreadable", "synthetic directory read failure"),
+    ("sync", "synthetic directory sync failure"), ("reread", "synthetic directory read failure"),
+    ("populated", "Unexpected files"),
+    ("changed", "stage changed between reads"), ("replaced", "stage directory changed"),
+))
+def test_drain_refuses_unsafe_sibling(job, monkeypatch, fault, reason):
+    sid = job.stage()
+    original = job.record(sid)
+    sibling = job.home / "connectcad-live" / "84185203c9d34119b2114089bf62fa56"
+    sibling.mkdir(mode=0o700)
+    if fault == "private":
+        sibling.chmod(0o755)
+    inode = sibling.stat().st_ino
+    extra = sibling / "debris"
+    if fault == "debris":
+        extra.touch()
+    if fault == "malformed":
+        path = sibling / "stage.json"
+        path.write_bytes(b"{")
+        path.chmod(0o600)
+    listdir, fsync = os.listdir, os.fsync
+    touched = []
+
+    def read(path):
+        if isinstance(path, int) and os.fstat(path).st_ino == inode:
+            if fault == "unreadable" or (fault == "reread" and "sync" in touched):
+                touched.append("read")
+                raise OSError("synthetic directory read failure")
+        return listdir(path)
+
+    def sync(fd):
+        if os.fstat(fd).st_ino == inode:
+            touched.append("sync")
+            if fault == "sync":
+                raise OSError("synthetic directory sync failure")
+            if fault == "populated":
+                extra.touch()
+            if fault == "changed":
+                os.utime(sibling, (1, 1))
+            if fault == "replaced":
+                sibling.rename(job.home / "moved-sibling")
+                sibling.mkdir(mode=0o700)
+        fsync(fd)
+
+    before = job.writes.copy()
+    reads = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "listdir", read)
+        patch.setattr(os, "fsync", sync)
+        result = job.run("cleanup", sid, guard=lambda *_: reads.append(True))
+    assert result["status"] == "refused" and reason in result["error"], result
+    expected_events = {
+        "unreadable": ["read"], "reread": ["sync", "read"], "sync": ["sync"],
+        "populated": ["sync"], "changed": ["sync"], "replaced": ["sync"],
+    }
+    assert touched == expected_events.get(fault, [])
+    assert reads == [] and job.writes == before and job.record(sid) == original
+    assert sibling.is_dir()
+
+
+@pytest.mark.parametrize("phase", ("ready", "verified", "no_change", "cleaning"))
+def test_cleanup_refuses_a_reason_in_an_eligible_phase(job, phase):
+    sid = job.stage()
+    if phase == "cleaning":
+        job.save(dict(job.record(sid), phase=phase))
+    elif phase != "ready":
+        job.invoke(sid, returned=True)
+        if phase == "verified":
+            job.attach(sid)
+        assert job.run("verify", sid)["status"] == phase
+    path = job.home / "connectcad-live" / sid / "stage.json"
+    invalid = dict(job.record(sid), error="the worksheet could not be verified")
+    path.write_text(json.dumps(invalid), encoding="utf-8")
+    reads = []
+    result = job.run("cleanup", sid, guard=lambda *_: reads.append(True))
+    assert result["status"] == "refused" and "Unexpected stage reason" in result["error"], result
+    assert reads == [] and job.deleted == [] and json.loads(path.read_bytes()) == invalid
 
 
 @pytest.mark.parametrize("action", (

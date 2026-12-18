@@ -12,7 +12,7 @@ from uuid import RFC_4122, UUID, uuid4
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "250a6ba3465a341630199d6734c1a7edd438e5001bb1eddd4ea9511803a0346b"
+RUNTIME_ID = "0cc9dd516e2bb2eeb3b8cba4b225ab9e02df5eba0b724afe538a8cf805719fcf"
 
 _ROOT = "connectcad-live"
 _RECORD = "stage.json"
@@ -162,7 +162,6 @@ def _validate(record, sid):
     _require(type(phase) is str and phase in _TRANSITIONS and type(returned) is bool,
              "Invalid phase or picker return flag")
     _require(phase == "preparing" or worksheet is not None, "Missing worksheet ownership")
-    _require(error is None or _text(error, single_line=False), "Invalid stage reason")
     if phase in ("preparing", "ready", "invoking"):
         _require(not returned and circuit is None, "Picker has no recorded return or verdict")
     if phase in ("returned", "no_change"):
@@ -171,6 +170,9 @@ def _validate(record, sid):
         _require(circuit is not None, "Missing verified Circuit UUID")
     if phase in ("unresolved", "drift"):
         _require(error is not None, "Missing verification reason")
+        _require(_text(error, single_line=False), "Invalid stage reason")
+    else:
+        _require(error is None, "Unexpected stage reason")
 
 
 def _transition(old, new):
@@ -328,8 +330,10 @@ class _Observation(NamedTuple):
     files: dict
 
 
-def _read_stage(root, stage, sid, package=None):
+def _read_stage(root, stage, sid, package=None, *, allow_empty=False):
     names = set(os.listdir(stage))
+    if allow_empty and not names:
+        return None
     _require(names <= {_RECORD, _PICKER}, "Unexpected files in ConnectCAD stage")
     _require(_RECORD in names, "Stage record is missing")
     data, record_id = _read_leaf(stage, _RECORD)
@@ -353,16 +357,19 @@ def _read_stage(root, stage, sid, package=None):
 
 
 @contextmanager
-def _observe(root, fd, sid, members, package=None):
+def _observe(root, fd, sid, members, package=None, *, allow_empty=False):
     _require(sid in members, "Unknown stage")
     with _directory(fd, sid, 0o700) as stage:
-        _require(_identity(os.fstat(stage)) == members[sid], "ConnectCAD stage directory changed")
-        first = _read_stage(root, stage, sid, package)
+        opened = os.fstat(stage)
+        _require(_identity(opened) == members[sid], "ConnectCAD stage directory changed")
+        first = _read_stage(root, stage, sid, package, allow_empty=allow_empty)
         os.fsync(stage)
         with _directory(fd, sid, 0o700) as reopened:
             _require(_identity(os.fstat(reopened)) == members[sid], "ConnectCAD stage directory changed")
-            second = _read_stage(root, reopened, sid, package)
-        _require(first == second, "ConnectCAD stage changed between reads")
+            second = _read_stage(root, reopened, sid, package, allow_empty=allow_empty)
+            _require(first == second and
+                     (first is not None or _signature(opened) == _signature(os.fstat(reopened))),
+                     "ConnectCAD stage changed between reads")
         _locked(root)
         _directory_entry(fd, sid, stage, 0o700)
         yield stage, second
@@ -384,14 +391,18 @@ def snapshot(home: Path, sid: str) -> Optional[dict]:
         return _read_stage(root, stage, sid).record
 
 
-def records(root: Path, *, package: Optional[Path] = None) -> list:
-    """Return records after locked durability and optional installed-package checks."""
+def records(root: Path, *, package: Optional[Path] = None, drain_target: Optional[str] = None) -> list:
+    """Read durable records. Verify and cleanup may pass an existing target ID to bypass empty siblings."""
+    if drain_target is not None:
+        _sid(drain_target)
     fd = _locked(root)
     members = _membership(fd, sync=True)
     result = []
     for sid in members:
-        with _observe(root, fd, sid, members, package) as (_, current):
-            result.append(current.record)
+        allow_empty = drain_target in members and sid != drain_target
+        with _observe(root, fd, sid, members, package, allow_empty=allow_empty) as (_, current):
+            if current is not None:
+                result.append(current.record)
     _require(_membership(fd) == members, "ConnectCAD stage membership changed")
     _locked(root)
     return result
@@ -468,15 +479,6 @@ def check_script(root: Path, sid: str, package: Path) -> Path:
     with _observe(root, fd, sid, _membership(fd, sync=True), package) as (_, current):
         _require(current.picker is not None, "Stage script is missing")
     return root / sid / _PICKER
-
-
-def ready_for_picker(root: Path, sid: str, package: Path) -> dict:
-    """Read and sync a ready stage and its exact published launcher under the lock."""
-    _sid(sid)
-    fd = _locked(root)
-    with _observe(root, fd, sid, _membership(fd, sync=True), package) as (_, current):
-        _require(current.record["phase"] == "ready", "The stage is no longer ready")
-        return current.record
 
 
 def _remove_directory(root, fd, sid, stage):
@@ -663,6 +665,7 @@ runtime_sources = _checks["runtime_sources"]
 runtime_file = _checks["runtime_file"]
 check_loaded = _checks["check_loaded"]
 check_menu_cache = _checks["check_menu_cache"]
+_signature = _checks["_signature"]
 
 
 _NATIVE_GUARD = """import sys

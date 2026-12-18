@@ -447,6 +447,52 @@ def test_changed_profile_start_refuses_before_list_api(fixture, monkeypatch, cha
     assert list_starts == []
 
 
+def test_stable_profile_start_cannot_hide_a_duplicate_socket(fixture, monkeypatch):
+    vs, record, ids, (src, _, _, _, _, _) = fixture
+    group = vs.profile(src)
+    members = vs.profile_members[group]
+    first = members[0]
+    duplicate = vs.socket(group, " out 1 ", "OUT", "LINE")
+    members.insert(0, members.pop())
+    assert vs.PrevObj(first) == duplicate
+    scope = drawing.scan(vs)
+
+    with pytest.raises(drawing.Mismatch, match="source Socket name is ambiguous"):
+        drawing.pair(vs, scope, ids, "LINE")
+
+    original = vs.FInGroup
+
+    def first_member(handle):
+        return first if handle == group else original(handle)
+
+    monkeypatch.setattr(vs, "FInGroup", first_member)
+    with pytest.raises(drawing.Unreadable, match="first Device profile member has a preceding object"):
+        drawing.pair(vs, scope, ids, "LINE")
+    assert drawing.delta(vs, record, scope)[0] == "unresolved"
+
+
+@pytest.mark.parametrize("failure", ["raised", "missing"])
+def test_profile_start_requires_readable_predecessor(fixture, monkeypatch, failure):
+    vs, _, ids, (src, _, _, _, _, _) = fixture
+    first = vs.FInGroup(vs.profile(src))
+    read_error = ValueError("profile predecessor read failed")
+
+    def previous(handle):
+        assert handle == first
+        raise read_error
+
+    if failure == "raised":
+        monkeypatch.setattr(vs, "PrevObj", previous)
+    else:
+        monkeypatch.delattr(type(vs), "PrevObj")
+    with pytest.raises(drawing.Unreadable, match="Cannot read the predecessor of the first Device profile member") as refused:
+        drawing.pair(vs, drawing.scan(vs), ids, "LINE")
+    if failure == "raised":
+        assert refused.value.__cause__ is read_error
+    else:
+        assert isinstance(refused.value.__cause__, AttributeError)
+
+
 @pytest.mark.parametrize("change", [
     "unchanged", "empty", "truncated", "extra", "substituted", "reordered", "repeated", "raised",
 ])

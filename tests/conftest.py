@@ -277,6 +277,11 @@ class FakeConnectCADDrawing:
     def FInGroup(self, h):
         return next(iter(self.profile_members.get(h, ())), 0)
 
+    def PrevObj(self, h):
+        members = self.profile_members[self.GetParent(h)]
+        index = members.index(h)
+        return members[index - 1] if index else 0
+
     def NextObj(self, h):
         if h in self.member_next:
             return self.member_next[h]

@@ -171,7 +171,8 @@ def test_consumption_cuts(native, monkeypatch, cut, phase, calls):
     ("picker_platform", "tested macOS"),
     ("worksheet", "Worksheet cell"), ("signal", "signal"), ("pair", "pair"),
     ("baseline", "baseline"), ("occupancy", "endpoint"), ("number", "number"),
-    ("menu", "command"), ("stale", "Unknown stage"),
+    ("menu", "command"), ("stale", "Unknown stage"), ("empty_sibling", "record is missing"),
+    ("reason", "Unexpected stage reason"),
 ))
 def test_launch_preserves_ready_on_refusal(native, monkeypatch, case, reason):
     from contextlib import ExitStack
@@ -180,6 +181,8 @@ def test_launch_preserves_ready_on_refusal(native, monkeypatch, case, reason):
     sid = p.sid
     original = p.record(sid)
     packet = p.path.read_bytes()
+    record_path = p.path.with_name("stage.json")
+    record_packet = record_path.read_bytes()
     if case in ("queue", "abandoned"):
         monkeypatch.setattr(p.drawing, "preflight_picker",
                             lambda *_: pytest.fail("drawing preflight ran with a busy queue"))
@@ -221,11 +224,20 @@ def test_launch_preserves_ready_on_refusal(native, monkeypatch, case, reason):
             p.raw.DoMenuTextByName = None
         elif case == "stale":
             sid = "54640024a5204b6cafdc03e132e47119"
+        elif case == "empty_sibling":
+            sibling = p.path.parent.parent / "54640024a5204b6cafdc03e132e47119"
+            sibling.mkdir(mode=0o700)
+        elif case == "reason":
+            record_path.write_text(json.dumps(dict(original, error="invocation failed")),
+                                   encoding="utf-8")
         with pytest.raises(Exception, match=reason):
             p.runtime.launch(p.raw, p.bridge, p.home, sid)
     assert p.menus == []
     if case == "script":
         p.path.write_bytes(packet)
+    if case == "reason":
+        assert json.loads(record_path.read_bytes())["error"] == "invocation failed"
+        record_path.write_bytes(record_packet)
     assert p.record(p.sid) == original
 
 
