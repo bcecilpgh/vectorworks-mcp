@@ -22,7 +22,17 @@ name, *args = sys.argv[1:]
 with (home / "calls.jsonl").open("a") as log:
     print(json.dumps([name, *args]), file=log)
 if name == "curl":
-    sys.exit(94)
+    if not os.environ.get("MOCK_BOOTSTRAP"):
+        sys.exit(94)
+    uvx = home / ".local/bin/uvx"
+    uvx.parent.mkdir(parents=True)
+    uvx.write_bytes(Path(os.environ["MOCK_BOOTSTRAP_UVX"]).read_bytes())
+    uvx.chmod(0o700)
+    if os.environ["MOCK_BOOTSTRAP"] == "wheel":
+        Path(os.environ["VWMCP_SOURCE"]).write_bytes(b"changed during bootstrap")
+    else:
+        (home / "client-started").touch()
+    print("exit 0")
 if name == "claude":
     config = home / ".claude.json"
     if args[:2] == ["mcp", "remove"]:
@@ -44,6 +54,15 @@ if name == "uvx" and "install-plugin" in args:
                 sys.exit(98)
             time.sleep(.025)
     if os.environ.get("FAIL_INSTALL"):
+        if os.environ.get("LINK_DURING_ROLLBACK"):
+            config = home / os.environ["LINK_DURING_ROLLBACK"]
+            config.unlink()
+            config.symlink_to(home / "preserved")
+        if os.environ.get("EXCHANGE_DURING_ROLLBACK"):
+            alternate = home / "independent"
+            alternate.write_bytes(b"independent update")
+            alternate.replace(home / os.environ["EXCHANGE_DURING_ROLLBACK"])
+            (home / "exchanged").touch()
         sys.exit(96)
     (home / "bridge-installed").touch()
 """
@@ -134,10 +153,15 @@ def test_setup_rejects_unqualified_wheel(setup, change):
 
 
 def test_setup_passes_identical_qualified_inputs(setup):
-    _, home, desktop, _, wheel, stubs, env = setup
+    _, home, desktop, code, wheel, stubs, env = setup
+    backups = {path.with_name(path.name + ".bak-vwmcp"): path.read_bytes()
+               for path in (desktop, code)}
+    for backup in backups:
+        backup.write_bytes(b"backup from previous setup")
     env["UV_OFFLINE"] = "1"
     result = _run(setup)
     assert result.returncode == 0, result.stderr
+    assert {backup: backup.read_bytes() for backup in backups} == backups
     calls = _calls(home)
     bridge, = [call for call in calls if call[0] == "uvx"]
     assert bridge == ["uvx", "--from", str(wheel), "vwmcp", "install-plugin",
@@ -218,16 +242,16 @@ replace = os.replace
 home = Path.home()
 desktop = home / "Library/Application Support/Claude/claude_desktop_config.json"
 
-def paused(source, destination):
-    if (os.environ.get("PAUSE_ROLLBACK") and Path(destination) == desktop
-            and "first" not in Path(source).read_text()):
+def paused(source, destination, **kwargs):
+    if (os.environ.get("PAUSE_ROLLBACK") and Path(destination).name == desktop.name
+            and "first" not in (desktop.parent / source).read_text()):
         (home / "setup-entered").touch()
         until = time.monotonic() + 12
         while not (home / "setup-release").exists():
             if time.monotonic() >= until:
                 sys.exit(98)
             time.sleep(.025)
-    return replace(source, destination)
+    return replace(source, destination, **kwargs)
 
 os.replace = paused
 exec(sys.argv[-1])
@@ -303,3 +327,286 @@ exec(sys.argv[-1])
     assert list(home.iterdir()) == []
     assert ((exchanged / desktop.relative_to(home)).read_bytes(),
             (exchanged / code.relative_to(home)).read_bytes()) == original
+
+
+@pytest.mark.parametrize(("client", "kind"), [("desktop", "symlink"), ("code", "hardlink"),
+                                             ("code", "directory")])
+def test_setup_refuses_unsafe_backup_before_any_config_effect(setup, client, kind):
+    _, home, desktop, code, _, _, _ = setup
+    original = desktop.read_bytes(), code.read_bytes()
+    target = home / "preserved"
+    target.write_bytes(b"preserve this")
+    path = desktop if client == "desktop" else code
+    backup = path.with_name(path.name + ".bak-vwmcp")
+    if kind == "symlink":
+        backup.symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, backup)
+    else:
+        backup.mkdir()
+    original_entry = backup.lstat()
+    result = _run(setup)
+    assert result.returncode != 0 and str(backup) in result.stderr
+    assert backup.lstat().st_ino == original_entry.st_ino
+    assert target.read_bytes() == b"preserve this"
+    assert (desktop.read_bytes(), code.read_bytes()) == original
+    assert not (home / "calls.jsonl").exists()
+    other = desktop if path == code else code
+    assert not other.with_name(other.name + ".bak-vwmcp").exists()
+
+
+@pytest.mark.parametrize("original_code", [True, False])
+def test_setup_rollback_preserves_link_and_restores_other_client(setup, original_code):
+    _, home, desktop, code, _, _, env = setup
+    original_desktop = desktop.read_bytes()
+    if not original_code:
+        code.unlink()
+    target = home / "preserved"
+    target.write_bytes(b"preserve this")
+    env.update(FAIL_INSTALL="1", LINK_DURING_ROLLBACK=code.name)
+    result = _run(setup)
+    assert result.returncode != 0 and f"Could not restore {code}" in result.stderr
+    assert code.is_symlink() and code.readlink() == target
+    assert target.read_bytes() == b"preserve this"
+    assert desktop.read_bytes() == original_desktop
+    assert "Keep Claude" in result.stderr and "Almost done" not in result.stdout
+
+
+def _wrap_setup_python(setup, program):
+    root, _, _, _, _, stubs, _ = setup
+    hook = root / "setup-check.py"
+    hook.write_text(program)
+    python, source = map(shlex.quote, (sys.executable, str(hook)))
+    (stubs / "python3").write_text(f'#!/bin/bash\nexec {python} -B {source} "$@"\n')
+
+
+def test_setup_refuses_config_exchanged_after_temp_sync(setup):
+    _, home, desktop, code, _, _, _ = setup
+    original_code = code.read_bytes()
+    _wrap_setup_python(setup, """
+import os, stat, sys
+from pathlib import Path
+
+fsync = os.fsync
+desktop = Path.home() / "Library/Application Support/Claude/claude_desktop_config.json"
+
+def exchange(fd):
+    fsync(fd)
+    if stat.S_ISREG(os.fstat(fd).st_mode) and any(
+            p.name.startswith("." + desktop.name + ".") and ".bak-vwmcp." not in p.name
+            for p in desktop.parent.iterdir()):
+        alternate = desktop.with_name("replacement")
+        alternate.write_bytes(b"keep this replacement")
+        os.replace(alternate, desktop)
+        (Path.home() / "exchanged").touch()
+
+os.fsync = exchange
+exec(sys.argv[-1])
+""")
+    result = _run(setup)
+    assert (home / "exchanged").is_file()
+    assert result.returncode != 0 and str(desktop) in result.stderr
+    assert desktop.read_bytes() == b"keep this replacement"
+    assert code.read_bytes() == original_code
+    assert not (home / "calls.jsonl").exists()
+
+
+def test_setup_syncs_parent_after_config_publication_and_restore(setup):
+    _, home, desktop, code, _, _, env = setup
+    original = desktop.read_bytes(), code.read_bytes()
+    env["FAIL_INSTALL"] = "1"
+    _wrap_setup_python(setup, """
+import json, os, stat, sys
+from pathlib import Path
+
+fsync = os.fsync
+home = Path.home()
+desktop = home / "Library/Application Support/Claude/claude_desktop_config.json"
+code = home / ".claude.json"
+paths = (desktop, code, *(p.with_name(p.name + ".bak-vwmcp") for p in (desktop, code)))
+
+def record(fd):
+    fsync(fd)
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        with (home / "config-syncs.jsonl").open("a") as log:
+            print(json.dumps([p.read_text() if p.exists() else None for p in paths]), file=log)
+
+os.fsync = record
+exec(sys.argv[-1])
+""")
+    result = _run(setup)
+    assert result.returncode != 0 and "exit status 96" in result.stderr
+    assert (desktop.read_bytes(), code.read_bytes()) == original
+    syncs = [json.loads(line) for line in (home / "config-syncs.jsonl").read_text().splitlines()]
+    desktop_original, code_original = (content.decode("utf-8") for content in original)
+    assert len(syncs) == 5
+    assert syncs[0] == [desktop_original, code_original, desktop_original, None]
+    assert syncs[1] == [desktop_original, code_original, desktop_original, code_original]
+    assert "vectorworks-2027" in syncs[2][0]
+    assert syncs[2] == syncs[3]
+    assert syncs[4] == syncs[1]
+
+
+@pytest.mark.parametrize("original_desktop", [True, False])
+@pytest.mark.parametrize("edit", [None, "in-place", "replace"])
+def test_setup_rolls_back_unobserved_desktop_publication(setup, original_desktop, edit):
+    _, home, desktop, code, _, _, env = setup
+    original_code = code.read_bytes()
+    original = desktop.read_bytes() if original_desktop else None
+    if original is None:
+        desktop.unlink()
+    if edit:
+        env["EDIT_AFTER_PUBLICATION"] = edit
+    _wrap_setup_python(setup, """
+import os, sys
+from pathlib import Path
+
+replace = os.replace
+original_stat = os.stat
+home = Path.home()
+desktop = home / "Library/Application Support/Claude/claude_desktop_config.json"
+armed = False
+
+def publish(source, target, **options):
+    global armed
+    replace(source, target, **options)
+    if target == desktop.name and not (home / "interrupted").exists():
+        armed = True
+
+def inspect(name, *args, **options):
+    global armed
+    if armed and name == desktop.name:
+        armed = False
+        (home / "interrupted").touch()
+        edit = os.environ.get("EDIT_AFTER_PUBLICATION")
+        if edit:
+            entry = original_stat(desktop)
+            data = desktop.read_bytes()
+            if edit == "in-place":
+                desktop.write_bytes(b" " + data[1:])
+                os.utime(desktop, ns=(entry.st_atime_ns, entry.st_mtime_ns))
+            else:
+                alternate = desktop.with_name("independent")
+                alternate.write_bytes(data)
+                alternate.chmod(entry.st_mode & 0o777)
+                os.utime(alternate, ns=(entry.st_atime_ns, entry.st_mtime_ns))
+                replace(alternate, desktop)
+                (home / "independent-inode").write_text(str(original_stat(desktop).st_ino))
+        raise InterruptedError("Desktop publication inspection interrupted")
+    return original_stat(name, *args, **options)
+
+os.replace = publish
+os.stat = inspect
+exec(sys.argv[-1])
+""")
+    result = _run(setup)
+    assert (home / "interrupted").is_file(), result.stderr
+    assert result.returncode != 0 and "Desktop publication inspection interrupted" in result.stderr
+    assert code.read_bytes() == original_code
+    assert not (home / "calls.jsonl").exists()
+    if edit:
+        if edit == "in-place":
+            assert desktop.read_bytes().startswith(b" ")
+        else:
+            assert desktop.stat().st_ino == int((home / "independent-inode").read_text())
+        assert f"Could not restore {desktop}" in result.stderr
+    else:
+        after = desktop.read_bytes() if desktop.exists() else None
+        assert after == original
+        assert "Could not restore" not in result.stderr
+
+
+def test_setup_checks_backup_before_uv_bootstrap(setup):
+    _, home, desktop, _, _, stubs, _ = setup
+    (stubs / "uvx").unlink()
+    backup = desktop.with_name(desktop.name + ".bak-vwmcp")
+    backup.symlink_to(home / "missing target")
+    result = _run(setup)
+    assert result.returncode != 0 and str(backup) in result.stderr
+    assert backup.is_symlink()
+    assert not (home / "calls.jsonl").exists()
+
+
+def test_setup_preserves_temp_exchanged_for_link(setup):
+    _, home, desktop, code, _, _, _ = setup
+    before = desktop.read_bytes(), code.read_bytes()
+    target = home / "preserved"
+    target.write_bytes(b"preserve this")
+    _wrap_setup_python(setup, """
+import os, stat, sys
+from pathlib import Path
+
+fsync = os.fsync
+home = Path.home()
+desktop = home / "Library/Application Support/Claude/claude_desktop_config.json"
+
+def exchange(fd):
+    fsync(fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return
+    for path in desktop.parent.glob("." + desktop.name + ".bak-vwmcp.*"):
+        if path.stat().st_ino == os.fstat(fd).st_ino:
+            path.unlink()
+            path.symlink_to(home / "preserved")
+            (home / "exchanged").touch()
+
+os.fsync = exchange
+exec(sys.argv[-1])
+""")
+    result = _run(setup)
+    assert (home / "exchanged").is_file()
+    assert result.returncode != 0 and "non-link file" in result.stderr
+    leftover, = desktop.parent.glob("." + desktop.name + ".bak-vwmcp.*")
+    assert leftover.readlink() == target
+    assert target.read_bytes() == b"preserve this"
+    assert not desktop.with_name(desktop.name + ".bak-vwmcp").exists()
+    assert (desktop.read_bytes(), code.read_bytes()) == before
+    assert not (home / "calls.jsonl").exists()
+
+
+def test_setup_removes_new_regular_config_on_install_failure(setup):
+    _, home, desktop, code, _, _, env = setup
+    original_desktop = desktop.read_bytes()
+    code.unlink()
+    env["FAIL_INSTALL"] = "1"
+    result = _run(setup)
+    assert result.returncode != 0 and "exit status 96" in result.stderr
+    assert not code.exists()
+    assert desktop.read_bytes() == original_desktop
+    assert not (home / "bridge-installed").exists()
+
+
+@pytest.mark.parametrize(("client", "original_code"), [("desktop", True), ("code", True),
+                                                      ("code", False)])
+def test_setup_rollback_preserves_independent_regular_update(setup, client, original_code):
+    _, home, desktop, code, _, _, env = setup
+    if not original_code:
+        code.unlink()
+    path, other = (desktop, code) if client == "desktop" else (code, desktop)
+    original_other = other.read_bytes()
+    env.update(FAIL_INSTALL="1", EXCHANGE_DURING_ROLLBACK=str(path.relative_to(home)))
+    result = _run(setup)
+    assert (home / "exchanged").is_file()
+    assert result.returncode != 0 and "exit status 96" in result.stderr
+    assert path.read_bytes() == b"independent update"
+    assert f"Could not restore {path}" in result.stderr
+    assert other.read_bytes() == original_other
+
+
+@pytest.mark.parametrize(("change", "diagnostic"), [
+    ("wheel", "differs from the qualified local wheel"),
+    ("clients", "Quit Claude Desktop and Claude Code"),
+])
+def test_setup_revalidates_after_uv_bootstrap_before_config_changes(setup, change, diagnostic):
+    _, home, desktop, code, _, stubs, env = setup
+    original = desktop.read_bytes(), code.read_bytes()
+    fixture_uvx = stubs / "uvx-fixture"
+    (stubs / "uvx").rename(fixture_uvx)
+    (stubs / "pgrep").write_text('#!/bin/bash\nif [ -e "$HOME/client-started" ]; then exit 0; fi\nexit 1\n')
+    env.update(MOCK_BOOTSTRAP=change, MOCK_BOOTSTRAP_UVX=str(fixture_uvx))
+    result = _run(setup)
+    assert result.returncode != 0 and diagnostic in result.stderr
+    assert _calls(home) == [["curl", "-LsSf", "https://astral.sh/uv/install.sh"]]
+    assert (desktop.read_bytes(), code.read_bytes()) == original
+    assert not any(path.with_name(path.name + ".bak-vwmcp").exists() for path in (desktop, code))
+    assert not (home / "bridge-installed").exists()

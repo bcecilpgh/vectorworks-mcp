@@ -107,8 +107,8 @@ def vw_doctor(
 
     Checks: bridge installed in the right Plug-ins folder and up to date (with
     the runtime helpers and check tables), the 'MCP Run Job' command file, Claude
-    settings, process, stale job files and logs. On macOS fix can also retire
-    verified empty stage folders at idle. Use the matching bridge home and
+    settings, process, queue activity, stage storage, stale files and logs.
+    On macOS fix can also retire verified empty stage folders at idle. Use the matching bridge home and
     follow the offline cutover instructions before upgrading an old home.
     Returns {ok, checks: [{name, ok
     (true / false / null = could not check here), detail, fix}], next_step,
@@ -124,9 +124,16 @@ def vw_doctor(
         out["installed"] = installed
     out["ok"] = all(c.ok is not False for c in checks)
     out["checks"] = [{"name": c.name, "ok": c.ok, "detail": c.detail, "fix": c.fix} for c in checks]
-    if "installed" in out:
-        out["next_step"] = (f"Bridge installed. {install.MENU_STEP} Quit and reopen Vectorworks so it "
-                            "loads the command, then call vw_ping.")
+    failure = next((c for name in ("runtime", "bridge", "repair") for c in checks
+                    if c.name == name and c.ok is False), None)
+    if installed is not None:
+        restart = (f"Bridge installed. {install.MENU_STEP} Quit and reopen Vectorworks so it "
+                   "loads the command.")
+        out["next_step"] = f"{restart} Then call vw_ping." if out["ok"] else restart
+        if failure is not None:
+            out["next_step"] += f" {failure.fix or failure.detail}"
+    elif failure is not None:
+        out["next_step"] = failure.fix or failure.detail
     elif not out["ok"]:
         out["next_step"] = install.repair_action(root, config.VW_VERSION)
     else:
@@ -294,9 +301,9 @@ def _remember_active(root: Path) -> None:
 def vw_list_documents() -> dict:
     """List the documents open in Vectorworks, front to back, and which one is active.
 
-    Read-only; asks macOS from outside Vectorworks (no job, no Accessibility
-    permission). Returns {documents: [names], active, paths: {name: path}}
-    for the paths this server has learned. Every other tool works on the
+    Read-only. Asks macOS for the window list without Accessibility permission.
+    A best-effort document_info job learns the active document's path. Returns
+    {documents: [names], active, paths: {name: path}} for the paths this server has learned. Every other tool works on the
     active document, so call this at session start and before writes; switch
     with vw_switch_document. Fails with "No document is open" when only the
     start screen shows."""
@@ -586,7 +593,7 @@ def vw_document_info() -> dict:
     document), units: {display_name, area_name}, active_layer, active_class,
     layer_count, class_count, selection_count}. Use it to confirm which
     document a write will land in;
-    vw_list_documents lists all open documents without a job."""
+    vw_list_documents lists all open documents."""
     return vw("document_info")
 
 

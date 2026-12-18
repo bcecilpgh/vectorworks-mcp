@@ -21,9 +21,10 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
+from uuid import uuid4
 
 
 def override(name, default=None):
@@ -57,21 +58,29 @@ def snapshot(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def read_regular(path, read, *, missing=False):
+def regular_entry(path, parent=None):
     try:
-        before = path.lstat()
+        entry = os.stat(path if parent is None else path.name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(entry.st_mode) or (parent is not None and entry.st_nlink != 1):
+        raise ValueError(f"Expected a regular, non-link file at {path}")
+    return snapshot(entry)
+
+
+def read_regular(path, read, *, parent=None, missing=False):
+    before = regular_entry(path, parent)
+    if before is None:
         if missing:
             return None
-        raise
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"Expected a regular, non-link file at {path}")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        raise FileNotFoundError(f"File is absent: {path}")
+    fd = os.open(path if parent is None else path.name,
+                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb") as stream:
-        if snapshot(os.fstat(fd)) != snapshot(before):
+        if snapshot(os.fstat(fd)) != before:
             raise ValueError(f"File changed while opening: {path}")
         result = read(stream)
-        if snapshot(os.fstat(fd)) != snapshot(before) or snapshot(path.lstat()) != snapshot(before):
+        if snapshot(os.fstat(fd)) != before or regular_entry(path, parent) != before:
             raise ValueError(f"File changed while reading: {path}")
         return result
 
@@ -88,16 +97,95 @@ def verify_wheel(path, expected):
         raise ValueError(f"VWMCP_SOURCE differs from the qualified local wheel: {path}")
 
 
-def write_config(path, data):
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def check_config_parent(path, parent):
+    opened = os.fstat(parent)
+    entry = path.parent.lstat()
+    if (not stat.S_ISDIR(entry.st_mode)
+            or (entry.st_dev, entry.st_ino) != (opened.st_dev, opened.st_ino)
+            or path.parent.resolve(strict=True) != path.parent):
+        raise ValueError(f"Configuration directory changed or uses a link: {path.parent}")
+
+
+@contextmanager
+def config_parent(path):
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
+        check_config_parent(path, parent)
+        yield parent
     finally:
-        Path(name).unlink(missing_ok=True)
+        os.close(parent)
+
+
+def config_entry(path):
+    with config_parent(path) as parent:
+        return regular_entry(path, parent)
+
+
+def require_config(path, parent, expected):
+    check_config_parent(path, parent)
+    if regular_entry(path, parent) != expected:
+        raise ValueError(f"Configuration file changed: {path}")
+
+
+class PendingPublication(NamedTuple):
+    signature: tuple
+    data: bytes
+
+
+def write_config(path, data, expected, *, changed=None):
+    with config_parent(path) as parent:
+        require_config(path, parent, expected)
+        if data is None:
+            if expected is not None:
+                os.unlink(path.name, dir_fd=parent)
+                os.fsync(parent)
+            return
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+        fd = os.open(temporary.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     mode=0o600, dir_fd=parent)
+        opened = None
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                opened = snapshot(os.fstat(stream.fileno()))
+                stream.write(data)
+                stream.flush()
+                written = snapshot(os.fstat(stream.fileno()))
+                os.fsync(stream.fileno())
+            if regular_entry(temporary, parent) != written:
+                raise ValueError(f"Configuration temporary changed: {temporary}")
+            require_config(path, parent, expected)
+            if changed is not None:
+                changed[path] = PendingPublication(written, data)
+            try:
+                os.replace(temporary.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                published = regular_entry(path, parent)
+                # Rename can change ctime. Remember the actual published signature for rollback.
+                if published is not None and published[:-1] == written[:-1]:
+                    opened = None
+                    if changed is not None:
+                        changed[path] = published
+            if opened is not None:
+                raise ValueError(f"Configuration publication changed: {path}")
+            os.fsync(parent)
+        finally:
+            if opened is not None:
+                try:
+                    entry = os.stat(temporary.name, dir_fd=parent, follow_symlinks=False)
+                    if (entry.st_dev, entry.st_ino) == opened[:2] and entry.st_nlink == 1:
+                        os.unlink(temporary.name, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+
+
+def register_config(path, args, expected, changed):
+    if config_entry(path) != expected:
+        raise ValueError(f"Configuration file changed: {path}")
+    changed[path] = expected
+    try:
+        subprocess.run(args, check=True)
+    finally:
+        changed[path] = config_entry(path)
 
 
 def clients_stopped():
@@ -161,6 +249,25 @@ def install():
 
 
 def configure(user, source, expected, server, env):
+    verify_wheel(source, expected)
+    clients_stopped()
+    claude = shutil.which("claude")
+    desktop = user / "Library/Application Support/Claude/claude_desktop_config.json"
+    code = user / ".claude.json"
+    paths = ([desktop] if desktop.parent.is_dir() else []) + ([code] if claude else [])
+    originals, entries = {}, {}
+    for path in paths:
+        with config_parent(path) as parent:
+            entries[path] = regular_entry(path, parent)
+            originals[path] = read_regular(path, lambda stream: stream.read(), parent=parent, missing=True)
+            require_config(path, parent, entries[path])
+    configurations = {path: json.loads(data) if data and data.strip() else {} for path, data in originals.items()}
+    for path, config in configurations.items():
+        if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
+            raise ValueError(f"Expected an MCP configuration object at {path}")
+    backups = {path: path.with_name(path.name + ".bak-vwmcp")
+               for path, data in originals.items() if data is not None}
+    backup_entries = {backup: config_entry(backup) for backup in backups.values()}
     uvx = shutil.which("uvx")
     if uvx is None:
         local = user / ".local/bin/uvx"
@@ -168,41 +275,31 @@ def configure(user, source, expected, server, env):
             print("Installing uv from astral.sh ...", flush=True)
             bootstrap = subprocess.check_output(["curl", "-LsSf", "https://astral.sh/uv/install.sh"])
             subprocess.run(["/bin/sh"], input=bootstrap, check=True)
+            verify_wheel(source, expected)
+            clients_stopped()
         uvx = str(local)
     if not os.access(uvx, os.X_OK):
         raise RuntimeError(f"Cannot execute uvx at {uvx}")
 
-    verify_wheel(source, expected)
-    clients_stopped()
-    claude = shutil.which("claude")
-    desktop = user / "Library/Application Support/Claude/claude_desktop_config.json"
-    code = user / ".claude.json"
-    paths = ([desktop] if desktop.parent.is_dir() else []) + ([code] if claude else [])
-    originals = {path: read_regular(path, lambda stream: stream.read(), missing=True) for path in paths}
-    configurations = {path: json.loads(data) if data and data.strip() else {} for path, data in originals.items()}
-    for path, config in configurations.items():
-        if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
-            raise ValueError(f"Expected an MCP configuration object at {path}")
     command = [uvx, "--from", str(source), "vwmcp"]
-    changed = []
+    changed = {}
     try:
-        for path, data in originals.items():
-            if data is not None:
-                write_config(path.with_name(path.name + ".bak-vwmcp"), data)
+        for path, backup in backups.items():
+            write_config(backup, originals[path], backup_entries[backup])
         if desktop in originals:
             config = configurations[desktop]
             config.setdefault("mcpServers", {})[server] = {
                 "command": uvx, "args": command[1:], "env": env,
             }
-            changed.append(desktop)
-            write_config(desktop, (json.dumps(config, indent=2) + "\n").encode("utf-8"))
+            write_config(desktop, (json.dumps(config, indent=2) + "\n").encode("utf-8"),
+                         entries[desktop], changed=changed)
         if claude:
-            changed.append(code)
+            scope = ["--scope", "user", server]
             if server in configurations[code].get("mcpServers", {}):
-                subprocess.run([claude, "mcp", "remove", "--scope", "user", server], check=True)
+                register_config(code, [claude, "mcp", "remove", *scope], entries[code], changed)
             flags = [arg for key, value in env.items() for arg in ("-e", f"{key}={value}")]
-            subprocess.run([claude, "mcp", "add", "--scope", "user", server, *flags, "--", *command],
-                           check=True)
+            register_config(code, [claude, "mcp", "add", *scope, *flags, "--", *command],
+                            changed.get(code, entries[code]), changed)
         verify_wheel(source, expected)
         clients_stopped()
         subprocess.run([*command, "install-plugin", "--vw-version", env["VWMCP_VW_VERSION"],
@@ -210,13 +307,22 @@ def configure(user, source, expected, server, env):
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         for path in reversed(changed):
             try:
-                original = originals[path]
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    write_config(path, original)
-            except OSError as exc:
-                print(f"Could not restore {path}: {exc}. Use the matching backup.", file=sys.stderr)
+                expected = changed[path]
+                if isinstance(expected, PendingPublication):
+                    # A failed first observation leaves ctime unknown. Verify
+                    # the written inode and content before trusting its current signature.
+                    with config_parent(path) as parent:
+                        current = regular_entry(path, parent)
+                        if current == entries[path]:
+                            continue
+                        if (current is None or current[:-1] != expected.signature[:-1]
+                                or read_regular(path, lambda stream: stream.read(), parent=parent) != expected.data):
+                            raise ValueError(f"Configuration file changed: {path}")
+                        expected = current
+                write_config(path, originals[path], expected)
+            except (OSError, ValueError) as exc:
+                action = "Use the matching backup." if path in backups else "Review the current configuration."
+                print(f"Could not restore {path}: {exc}. {action}", file=sys.stderr)
         raise
 
     print(

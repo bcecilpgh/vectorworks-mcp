@@ -8,6 +8,7 @@ import sys
 import threading
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 
 import pytest
 import vwmcp_bridge as menu
@@ -237,6 +238,7 @@ def test_doctor_exclusion(repair_world, isolated_python, monkeypatch):
     assert next(c for c in checks if c.name == "bridge").ok
     busy = ["busy", "picker busy", "menu busy"] * 2
     assert installed and admissions == {"prune": busy, "install": busy}
+    assert "removed 1 stale results" in next(c for c in checks if c.name == "runtime").detail
     assert _run_child(isolated_python, "locks", selected, previous) == ["2"]
 
 
@@ -289,6 +291,90 @@ def test_empty_stage_only_doctor_removes(repair_world, fake_vs):
     assert not stage.exists()
     assert cc_state.snapshot(selected, stage_id) is None
     assert fake_vs.calls == []
+
+
+def test_mcp_doctor_fix_diagnoses_server_alias(repair_world, monkeypatch):
+    home, target, _, selected = repair_world
+    alias = home / "alias"
+    selected.mkdir()
+    alias.symlink_to(selected, target_is_directory=True)
+    install.install_plugin(target, alias, platform="darwin")
+    assert queue_guard.setting(target / install.HOME_FILE, home / ".vwmcp")[2] == selected
+    before = _inventory(target)
+    fix = doctor.fix_and_check
+    monkeypatch.setattr(app, "get_bridge", lambda: SimpleNamespace(root=alias))
+    monkeypatch.setattr(doctor, "fix_and_check", lambda root: fix(root, **_check_options(home)))
+    out = generic.vw_doctor(fix=True)
+    assert out["ok"] is False and "installed" not in out
+    assert "VWMCP_HOME" in out["next_step"] and "exact absolute path" in out["next_step"]
+    assert _inventory(target) == before
+
+
+@pytest.mark.parametrize("entry_point", ["cli", "mcp"])
+def test_doctor_refuses_server_alias_before_repair(repair_world, monkeypatch, capsys, entry_point):
+    home, target, _, selected = repair_world
+    alias = home / "server home link"
+    selected.mkdir()
+    alias.symlink_to(selected, target_is_directory=True)
+    old = selected / "results" / "old.json"
+    old.parent.mkdir()
+    old.write_text("{}")
+    os.utime(old, (1, 1))
+    options = _check_options(home)
+    if entry_point == "cli":
+        install.install_plugin(target, selected, platform="darwin")
+    before_target, before_home = _inventory(target.parent), _inventory(selected)
+    if entry_point == "cli":
+        run_checks = doctor.run_checks
+        monkeypatch.setattr(doctor, "run_checks", lambda **kwargs: run_checks(
+            root=alias, **{**options, **kwargs},
+        ))
+        monkeypatch.setattr(sys, "argv", ["vwmcp", "doctor", "--fix", "--vw-version", "2027"])
+        with pytest.raises(SystemExit) as exit_status:
+            server.main()
+        assert exit_status.value.code == 1
+        output = capsys.readouterr().out
+        assert "FAIL runtime" in output and "canonical" in output and "VWMCP_HOME" in output
+    else:
+        fix = doctor.fix_and_check
+        monkeypatch.setattr(app, "get_bridge", lambda: SimpleNamespace(root=alias))
+        monkeypatch.setattr(doctor, "fix_and_check", lambda root: fix(root, **options))
+        result = generic.vw_doctor(fix=True)
+        assert result["ok"] is False and "installed" not in result
+        runtime = next(c for c in result["checks"] if c["name"] == "runtime")
+        assert runtime["ok"] is False and "canonical" in runtime["detail"]
+        assert "exact absolute path" in result["next_step"]
+        assert not target.exists() and not (home / ".vwmcp").exists()
+    assert _inventory(target.parent) == before_target
+    assert _inventory(selected) == before_home
+
+
+@pytest.mark.parametrize("install_bridge", [False, True])
+def test_doctor_repairs_canonical_missing_home(repair_world, install_bridge):
+    home, target, _, selected = repair_world
+    selected = selected / "nested"
+    assert not selected.parent.exists()
+    options = _check_options(home)
+    if install_bridge:
+        checks, installed = doctor.fix_and_check(selected, **options)
+        assert installed and (target / install.HOME_FILE).read_text().strip() == str(selected)
+    else:
+        checks = doctor.run_checks(root=selected, fix=True, **options)
+        assert not target.exists()
+    assert (selected / "jobs").is_dir()
+    assert next(c for c in checks if c.name == "runtime").ok is True
+
+
+def test_mcp_doctor_reports_empty_stage_prune(repair_world):
+    home, target, _, selected = repair_world
+    install.install_plugin(target, selected, platform="darwin")
+    stage = selected / "connectcad-live" / "f2fe773e323c4508ba023af736522d2b"
+    stage.mkdir(mode=0o700, parents=True)
+    stage.parent.chmod(0o700)
+    checks, installed = doctor.fix_and_check(selected, **_check_options(home))
+    runtime = next(c for c in checks if c.name == "runtime")
+    assert runtime.ok is True and "removed 1 empty ConnectCAD stage directory" in runtime.detail
+    assert installed is None and not stage.exists()
 
 
 @pytest.mark.parametrize("selection", ["relative", "", "/ambiguous/../queue", "/path\r", "/path\n", "/path\udcff"])

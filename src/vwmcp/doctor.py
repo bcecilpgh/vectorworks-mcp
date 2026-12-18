@@ -14,7 +14,9 @@ import re
 import stat
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +25,12 @@ from vwmcp.client import DEFAULT_ROOT
 
 STALE_RESULT_AGE = 60 * 60  # results nobody collected (server timed out / died)
 STALE_JOB_AGE = 10 * 60  # jobs far older than any server timeout
+_STALE_FILES = (
+    ("results", (".json",), STALE_RESULT_AGE),
+    ("jobs", (".json", ".tmp"), STALE_JOB_AGE),
+    ("jobs", (".cancelled",), STALE_JOB_AGE),
+    ("lib", (".py",), 7 * 86400),
+)
 
 
 @dataclass
@@ -100,7 +108,15 @@ def check_bridge(
     try:
         if platform == "darwin":
             folder = install._mac_target(folder)
-            present, _, bridge_root = queue_guard.setting(folder / install.HOME_FILE, default)
+            setting = folder / install.HOME_FILE
+            try:
+                present, _, bridge_root = queue_guard.setting(setting, default)
+            except queue_guard.QueueError as exc:
+                return Check(
+                    "bridge", False, f"Cannot select the installed bridge home at {setting}: {exc}",
+                    f"Correct {setting} manually. Use a regular UTF-8 file containing the matching "
+                    "absolute bridge home, then restart Vectorworks.",
+                )
             expected, _ = install.home_bytes(expected_home)
             queue_guard.require_current(bridge_root)
             queue_guard.require_current(expected)
@@ -238,38 +254,159 @@ def _older_than(folder: Path, pattern: str, age: float, now: float, *, mac: bool
     return stale
 
 
+def _stale_counts(results: int, jobs: int, cancelled: int, libs: int) -> str:
+    return f"{results} stale results, {jobs} stale jobs, {cancelled} cancelled jobs, {libs} stale libraries"
+
+
+def _missing_runtime(root: Path) -> Check:
+    return Check("runtime", True, f"{root} not created yet (first request creates it)")
+
+
 def _runtime(root: Path, now: float, fix: bool, *, mac: bool) -> Check:
     if not root.exists():
-        return Check("runtime", True, f"{root} not created yet (first request creates it)")
-    stale_results = _older_than(root / "results", "*.json", STALE_RESULT_AGE, now, mac=mac)
-    stale_jobs = _older_than(root / "jobs", "*.json", STALE_JOB_AGE, now, mac=mac)
-    stale_jobs += _older_than(root / "jobs", "*.tmp", STALE_JOB_AGE, now, mac=mac)
-    cancelled = _older_than(root / "jobs", "*.cancelled", STALE_JOB_AGE, now, mac=mac)
-    libs = _older_than(root / "lib", "*.py", 7 * 86400, now, mac=mac)
-    counts = (f"{len(stale_results)} stale results, {len(stale_jobs)} stale jobs, "
-              f"{len(cancelled)} cancelled jobs, {len(libs)} stale libraries")
-    stale = stale_results + stale_jobs + cancelled + libs
-    if not stale:
+        return _missing_runtime(root)
+    stale = [
+        [path for suffix in suffixes for path in _older_than(root / name, f"*{suffix}", age, now, mac=mac)]
+        for name, suffixes, age in _STALE_FILES
+    ]
+    if not any(stale):
         return Check("runtime", True, f"{root} clean")
+    counts = _stale_counts(*map(len, stale))
     if fix:
-        for path in stale:
-            path.unlink(missing_ok=True)
+        for group in stale:
+            for path in group:
+                path.unlink(missing_ok=True)
         return Check("runtime", True, f"removed {counts}")
     return Check("runtime", True, f"{counts} in {root}", "Run Doctor repair after draining outstanding work.")
 
 
-def check_runtime(root: Path, now: float, fix: bool, platform: str = sys.platform) -> Check:
-    if platform == "darwin":
+def _directory_entries(home_fd, directory: Path):
+    """Inspect names relative to the observed home without following queue links."""
+    with ExitStack() as stack:
         try:
-            root, _ = install.home_bytes(root)
-            queue_guard.require_current(root)
-        except (install.RepairError, queue_guard.QueueError) as exc:
-            return Check("runtime", False, str(exc))
-        if fix:
-            return Check("runtime", False, "Mac runtime repair requires the matching Doctor context.")
+            fd = stack.enter_context(cc_state._directory(home_fd, directory.name))
+        except FileNotFoundError:
+            return [], False
+        before = cc_state._signature(os.fstat(fd))
+        entries = []
+        for name in os.listdir(fd):
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            entries.append((name, info))
+        cc_state._directory_entry(home_fd, directory.name, fd)
+        return entries, before != cc_state._signature(os.fstat(fd))
+
+
+def _queue_activity(parent, root: Path, now: float):
+    # As in require_idle, only cancelled jobs and published results are terminal.
+    kinds = {"jobs": {".json": "queued job", ".running": "running job",
+                      ".tmp": "unfinished job", ".cancelled": None},
+             "results": {".tmp": "unfinished result", ".json": None}}
+    activity = Counter()
+    observed = {}
+    changed = False
+    for name, suffixes in kinds.items():
+        folder = root / name
+        try:
+            entries, moved = _directory_entries(parent, folder)
+        except (OSError, cc_state.StateError) as exc:
+            raise install.RepairError(f"Cannot inspect queue directory {folder}: {exc}") from exc
+        changed |= moved
+        observed[name] = entries
+        for leaf, info in entries:
+            suffix = Path(leaf).suffix
+            if suffix not in suffixes or not stat.S_ISREG(info.st_mode):
+                raise install.RepairError(f"Unexpected or unsafe queue entry: {folder / leaf}")
+            if label := suffixes[suffix]:
+                activity[label] += 1
+    observed["lib"], _ = _directory_entries(parent, root / "lib")
+    stale = tuple(
+        sum(leaf.endswith(suffixes) and stat.S_ISREG(info.st_mode) and now - info.st_mtime > age
+            for leaf, info in observed[name])
+        for name, suffixes, age in _STALE_FILES
+    )
+    return activity, stale, changed
+
+
+def _stage_activity(parent, root: Path) -> tuple[int, int]:
+    storage = root / cc_state._ROOT
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(cc_state._directory(parent, storage.name, 0o700))
+        except FileNotFoundError:
+            return 0, 0
+        members = cc_state._membership(fd)
+        active = 0
+        for sid, identity in members.items():
+            with cc_state._directory(fd, sid, 0o700) as stage:
+                opened = os.fstat(stage)
+                cc_state._require(cc_state._identity(opened) == identity, "ConnectCAD stage directory changed")
+                observed = cc_state._read_stage(storage, stage, sid, allow_empty=True)
+                cc_state._directory_entry(fd, sid, stage, 0o700)
+                cc_state._require(cc_state._signature(os.fstat(stage)) == cc_state._signature(opened),
+                                  "ConnectCAD stage changed while checking")
+                active += observed is not None
+        cc_state._directory_entry(parent, storage.name, fd, 0o700)
+        cc_state._require(cc_state._membership(fd) == members, "ConnectCAD stage membership changed")
+    return active, len(members) - active
+
+
+def _mac_home_failure(root: Path, exc: Exception) -> Check:
+    return Check(
+        "runtime", False, f"Cannot inspect the canonical ConnectCAD server home {root}: {exc}",
+        "Set VWMCP_HOME to the exact absolute path of the matching bridge home, using its "
+        "on-disk spelling and no symbolic links, then restart this server.",
+    )
+
+
+def _mac_runtime(root: Path, now: float) -> Check:
+    root = Path(root)
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(cc_state._home(root))
+        except FileNotFoundError:
+            return _missing_runtime(root)
+        except (OSError, cc_state.StateError) as exc:
+            return _mac_home_failure(root, exc)
+
+        try:
+            os.stat("connectcad-stages", dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            return Check("runtime", False, f"Bridge home contains legacy ConnectCAD state: {root / 'connectcad-stages'}")
+
+        activity, stale, changed = _queue_activity(parent, root, now)
+        try:
+            active, empty = _stage_activity(parent, root)
+        except (OSError, cc_state.StateError) as exc:
+            return Check("runtime", False, f"Cannot inspect ConnectCAD stage storage {root / cc_state._ROOT}: {exc}")
+
+    details = [f"{count} {label}{'s' if count != 1 else ''}" for label, count in activity.items()]
+    if changed:
+        details.append("queue changed during inspection")
+    if active:
+        details.append(f"{active} active ConnectCAD stage{'s' if active != 1 else ''}")
+    if empty:
+        details.append(f"{empty} empty ConnectCAD stage director{'ies' if empty != 1 else 'y'}")
+    if any(stale):
+        details.append(_stale_counts(*stale))
+    if not details:
+        return Check("runtime", True, f"{root} clean")
+    fix = "Run Doctor repair after draining outstanding work." if empty or any(stale) else ""
+    return Check("runtime", True, f"{', '.join(details)} in {root}", fix)
+
+
+def check_runtime(root: Path, now: float, fix: bool, platform: str = sys.platform) -> Check:
+    if platform == "darwin" and fix:
+        return Check("runtime", False, "Mac runtime repair requires the matching Doctor context.")
     try:
-        return _runtime(root, now, fix, mac=platform == "darwin")
-    except (OSError, install.RepairError) as exc:
+        if platform == "darwin":
+            return _mac_runtime(root, now)
+        return _runtime(root, now, fix, mac=False)
+    except (OSError, install.RepairError, cc_state.StateError) as exc:
         return Check("runtime", False, str(exc))
 
 
@@ -278,7 +415,9 @@ def _prune(operation: install.Repair, now: float) -> Check:
     if operation.empty_stages:
         for sid in operation.empty_stages:
             cc_state.remove_empty(operation.stage_root, sid)
-        result.detail += f"; removed {len(operation.empty_stages)} empty ConnectCAD directories"
+        count = len(operation.empty_stages)
+        removed = f"removed {count} empty ConnectCAD stage director{'ies' if count != 1 else 'y'}"
+        result.detail = f"{result.detail}; {removed}" if result.detail.startswith("removed ") else removed
     return result
 
 
@@ -333,6 +472,15 @@ def _diagnose(
 def _repair_checks(home, root, vw_version, platform, app_name, uptime, now, apps, environ,
                    *, install_bridge: bool):
     args = (home, root, vw_version, platform, app_name, uptime, now, apps, environ)
+    if platform == "darwin":
+        try:
+            with cc_state._home(root):
+                pass
+        except FileNotFoundError:
+            pass
+        except (OSError, cc_state.StateError) as exc:
+            return _diagnose(*args, runtime=_mac_home_failure(root, exc)), None
+
     try:
         target = _target(home, vw_version, platform, environ)
     except SystemExit:
@@ -344,7 +492,7 @@ def _repair_checks(home, root, vw_version, platform, app_name, uptime, now, apps
             if not install_bridge:
                 return _diagnose(*args, target=operation.target, runtime=_prune(operation, now)), None
             checks = _diagnose(*args, target=operation.target)
-            _prune(operation, now)
+            pruned = _prune(operation, now)
             installed = None
             if any(c.name == "bridge" and c.ok is False for c in checks):
                 installed = install._install_locked(operation)
@@ -353,10 +501,14 @@ def _repair_checks(home, root, vw_version, platform, app_name, uptime, now, apps
                 bridge = next(c for c in verified if c.name == "bridge")
                 if bridge.ok is not True:
                     raise install.RepairError(f"Possible partial install: {bridge.detail}. Repair and restart before use.")
+            if platform == "darwin" and pruned.detail.startswith("removed "):
+                runtime = next(c for c in verified if c.name == "runtime")
+                runtime.detail += f"; {pruned.detail}"
             return verified, installed
     except install.RepairError as exc:
         checks = _diagnose(*args, target=target)
-        checks.append(Check("repair", False, str(exc), install.repair_action(root, vw_version)))
+        bridge = next(c for c in checks if c.name == "bridge")
+        checks.append(Check("repair", False, str(exc), bridge.fix or install.repair_action(root, vw_version)))
         return checks, None
 
 

@@ -2,10 +2,11 @@ import json
 import os
 import sys
 import time
+from uuid import uuid4
 
 import pytest
 
-from vwmcp import app, doctor, install, queue_guard
+from vwmcp import app, cc_state, doctor, install, queue_guard
 
 
 @pytest.fixture(autouse=True)
@@ -209,6 +210,145 @@ def test_runtime_check_counts_cancelled_jobs_and_stale_libraries(tmp_path):
     assert not (root / "jobs" / "x.cancelled").exists() and not (root / "lib" / "abc.py").exists()
 
 
+@pytest.mark.parametrize(("directory", "leaf", "detail"), [
+    ("jobs", "work.json", "1 queued job"),
+    ("jobs", "work.running", "1 running job"),
+    ("jobs", "work.tmp", "1 unfinished job"),
+    ("results", "work.json.tmp", "1 unfinished result"),
+])
+def test_read_only_runtime_reports_queue_activity(tmp_path, monkeypatch, directory, leaf, detail):
+    root = tmp_path / "runtime"
+    artifact = root / directory / leaf
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("{}")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Read-only Doctor acquired a lease")
+
+    monkeypatch.setattr(queue_guard, "jobs", forbidden)
+    monkeypatch.setattr(queue_guard, "admission", forbidden)
+    result = doctor.check_runtime(root, time.time(), False, "darwin")
+    assert result.ok is True and detail in result.detail and "clean" not in result.detail
+    assert sorted(root.rglob("*")) == [artifact.parent, artifact]
+    assert artifact.read_text() == "{}"
+
+
+def test_read_only_runtime_accepts_finished_results_without_jobs(tmp_path):
+    folder = tmp_path / "results"
+    folder.mkdir()
+    (folder / "finished.json").write_text("{}")
+    result = doctor.check_runtime(tmp_path, time.time(), False, "darwin")
+    assert result.ok is True and "clean" in result.detail
+    assert not (tmp_path / "jobs").exists()
+
+
+@pytest.mark.parametrize("case", ["queue_link", "result_link", "unknown", "unreadable"])
+def test_read_only_runtime_rejects_ambiguous_queue(tmp_path, monkeypatch, case):
+    external = tmp_path / "external"
+    external.mkdir()
+    finished = external / "finished.json"
+    finished.write_text("{}")
+    root = tmp_path / "runtime"
+    root.mkdir()
+    if case == "queue_link":
+        (root / "results").symlink_to(external, target_is_directory=True)
+    else:
+        results = root / "results"
+        results.mkdir()
+        if case == "result_link":
+            (results / finished.name).symlink_to(finished)
+        elif case == "unknown":
+            (results / "unexpected").touch()
+        else:
+            original = os.open
+
+            def unreadable(path, *args, **kwargs):
+                if path in ("results", results):
+                    raise PermissionError("test denied access to results")
+                return original(path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "open", unreadable)
+    result = doctor.check_runtime(root, time.time(), False, "darwin")
+    assert result.ok is False and "results" in result.detail and "clean" not in result.detail
+    assert not (root / "jobs").exists()
+    assert finished.read_text() == "{}"
+
+
+@pytest.mark.parametrize("case", ["empty", "ready", "bad_name", "mode", "link", "leaf_link", "invalid"])
+def test_read_only_runtime_distinguishes_stage_storage(tmp_path, monkeypatch, case):
+    home = setup_home(tmp_path, bridge_version=app.EXPECTED_BRIDGE_VERSION)
+    package = install.plugin_dir("2026", platform="darwin", home=home)
+    root = home / ".vwmcp"
+    storage = root / cc_state._ROOT
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sid = uuid4().hex
+    stage = storage / ("bad_name" if case == "bad_name" else sid)
+    if case == "link":
+        external = tmp_path / "elsewhere"
+        external.mkdir(mode=0o700)
+        stage.symlink_to(external, target_is_directory=True)
+    elif case == "ready":
+        drawing = tmp_path / "Plan.vwx"
+        drawing.touch()
+        record = {
+            "stage_id": sid, "document": {"name": drawing.name, "path": str(drawing)},
+            "layer": "Layer", "layer_uuid": str(uuid4()), "signal": "LINE",
+            "circuit_number": "MCP-" + sid[:16].upper(),
+            "worksheet_name": "MCP ConnectCAD " + sid, "worksheet_uuid": None,
+            "baseline": [], "phase": "preparing", "returned": False,
+            "error": None, "circuit_uuid": None,
+        }
+        for end, device in (("source", "Source"), ("destination", "Destination")):
+            record[end] = {"device_uuid": str(uuid4()), "socket_uuid": str(uuid4()),
+                           "device": device, "socket": "A", "device_type": "Generic"}
+        with cc_state.locked(root) as locked:
+            cc_state.save(locked, record)
+            owned = dict(record, worksheet_uuid=str(uuid4()))
+            cc_state.save(locked, owned)
+            cc_state.publish_script(locked, sid, cc_state.script(root, sid, package))
+            cc_state.save(locked, dict(owned, phase="ready"))
+        assert cc_state.snapshot(root, sid)["phase"] == "ready"
+    else:
+        stage.mkdir(mode=0o700)
+        if case == "mode":
+            stage.chmod(0o755)
+        if case in ("invalid", "leaf_link"):
+            record_path = stage / "stage.json"
+            data = tmp_path / "external.json" if case == "leaf_link" else record_path
+            data.write_bytes(b"not JSON")
+            data.chmod(0o600)
+            if case == "leaf_link":
+                record_path.symlink_to(data)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Read-only Doctor locked or synchronized stage storage")
+
+    monkeypatch.setattr(cc_state, "locked", forbidden)
+    monkeypatch.setattr(os, "fsync", forbidden)
+    before = sorted(root.rglob("*"))
+    result = doctor.check_runtime(root, time.time(), False, "darwin")
+    assert sorted(root.rglob("*")) == before
+    assert "clean" not in result.detail
+    if case in ("empty", "ready"):
+        expected = {"empty": "1 empty ConnectCAD", "ready": "1 active ConnectCAD"}[case]
+        assert result.ok is True and expected in result.detail
+    else:
+        assert result.ok is False and "ConnectCAD" in result.detail
+
+
+@pytest.mark.parametrize("case", ["link", "ancestor", "relative"])
+def test_read_only_runtime_diagnoses_noncanonical_server_home(tmp_path, case):
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    root = {"link": alias, "ancestor": alias / "nested", "relative": "relative"}[case]
+    result = doctor.check_runtime(root, time.time(), False, "darwin")
+    assert result.ok is False and "canonical" in result.detail
+    assert "VWMCP_HOME" in result.fix and "restart" in result.fix.lower()
+    assert not list(actual.iterdir())
+
+
 def test_check_runtime_fix_has_no_unlocked_mac_path(tmp_path):
     folder = tmp_path / "results"
     folder.mkdir()
@@ -240,6 +380,9 @@ def test_read_only_bridge_diagnoses_invalid_home_setting(tmp_path):
     setting.write_bytes(b"bad\xff\n")
     check = run(home, home / ".vwmcp")["bridge"]
     assert check.ok is False and "UTF-8" in check.detail
+    assert "manually" in check.fix and str(setting) in check.fix and "fix=True" not in check.fix
+    repair = run(home, home / ".vwmcp", fix=True)["repair"]
+    assert repair.ok is False and repair.fix == check.fix
     assert setting.read_bytes() == b"bad\xff\n"
 
 

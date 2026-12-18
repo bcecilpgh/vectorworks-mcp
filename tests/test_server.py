@@ -241,7 +241,29 @@ def test_doctor_reports_checks_without_fixing(monkeypatch):
                                 "fix": "Use the matching Doctor after draining jobs."}
     assert out["checks"][2]["ok"] is None
     assert "installed" not in out
-    assert "fix=True" in out["next_step"]
+    assert out["next_step"] == out["checks"][1]["fix"]
+
+
+@pytest.mark.parametrize("case", ["setting", "home", "unreadable", "late_failure"])
+def test_doctor_uses_recovery_guidance(monkeypatch, case):
+    from vwmcp import doctor
+
+    check = {
+        "setting": doctor.Check("bridge", False, "Damaged home setting", "Correct the setting manually."),
+        "home": doctor.Check("runtime", False, "Noncanonical home", "Set VWMCP_HOME to the canonical path."),
+        "unreadable": doctor.Check("runtime", False, "Runtime is unreadable."),
+        "late_failure": doctor.Check("runtime", False, "Ambiguous stage storage."),
+    }[case]
+    checks = [c for c in _checks() if c.name != check.name] + [check]
+    installed = "Installed" if case == "late_failure" else None
+    monkeypatch.setattr(doctor, "run_checks", lambda **kwargs: checks)
+    monkeypatch.setattr(doctor, "fix_and_check", lambda root: (checks, installed))
+    out = server.vw_doctor(fix=installed is not None)
+    assert out["ok"] is False
+    assert (check.fix or check.detail) in out["next_step"]
+    assert "fix=True" not in out["next_step"] and "vw_ping" not in out["next_step"]
+    if installed:
+        assert "Quit and reopen Vectorworks" in out["next_step"]
 
 
 def test_doctor_fix_installs_missing_bridge(monkeypatch, tmp_path):
