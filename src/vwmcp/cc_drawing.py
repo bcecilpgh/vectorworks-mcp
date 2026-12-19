@@ -7,7 +7,7 @@ import sys
 
 from . import cc_state
 
-RUNTIME_ID = "5ee9c7ac2ffd86f4306b1d24338ba45eda05b9fb2372c34e8d9ebdf53f11a318"
+RUNTIME_ID = "05c1c3bc137135d99a0939e036d5765beb88319ee5412d518f22fbd7a060c7cc"
 
 
 TESTED_BUILDS = {(31, 7, 0, 1, 879357)}
@@ -433,10 +433,20 @@ def unused(vs, scan, record):
                 raise Mismatch("A selected endpoint already appears in a Circuit record")
 
 
+@_read
+def pinned_scan_layer(vs, census, pins):
+    """Require the census to use the design layer established by context."""
+    active = census["active"]
+    if _uuid(vs, active, "active layer") != pins["layer_uuid"]:
+        raise Unreadable("The Circuit scan does not use the pinned design layer")
+    return active
+
+
 def preflight_picker(vs, record):
     """Re-establish the exact drawing facts that made this stage ready."""
     context(vs, record["document"], record)
     census = scan(vs)
+    pinned_scan_layer(vs, census, record)
     pins = pair(vs, census, record, record["signal"])
     if any(record[end] != pin for end, pin in pins.items()):
         raise Mismatch("The pinned ConnectCAD pair has changed")
@@ -524,9 +534,7 @@ def _attachment(vs, record, handle, active):
 
 @_read
 def _observe_delta(vs, record, scan):
-    active = scan["active"]
-    if _uuid(vs, active, "active layer") != record["layer_uuid"]:
-        raise Unreadable("The Circuit scan does not use the pinned design layer")
+    active = pinned_scan_layer(vs, scan, record)
     current = pair(vs, scan, record, record["signal"])
     if any(current[end] != record[end] for end, _, _ in _ENDS):
         raise Mismatch("The selected ConnectCAD pair changed")

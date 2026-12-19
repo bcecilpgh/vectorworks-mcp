@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import BRIDGE_SOURCE, HOST_SOURCE
-from test_cc_runtime import embedded, job
+from test_cc_runtime import embedded, job, switch_active_for_census
 from test_bridge import read_result, write_job
 from vwmcp import app, calls
 from vwmcp.client import Bridge
@@ -100,6 +100,18 @@ def native(picker, monkeypatch):
         if key == "vwmcp_bridge" or key == "vwmcp" or key.startswith("vwmcp."):
             monkeypatch.delitem(sys.modules, key)
     return p
+
+
+def test_picker_refuses_census_on_other_layer(native, monkeypatch):
+    p = native
+    record = p.path.with_name("stage.json")
+    before = record.read_bytes(), p.path.read_bytes(), list(p.writes)
+    reads, expected = switch_active_for_census(p, monkeypatch)
+    with pytest.raises(p.drawing.Unreadable, match="pinned design layer"):
+        p.runtime.launch(p.raw, p.bridge, p.home, p.sid)
+    assert reads == expected
+    assert p.menus == []
+    assert (record.read_bytes(), p.path.read_bytes(), p.writes) == before
 
 
 def test_picker_exclusion(native):

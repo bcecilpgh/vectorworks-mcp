@@ -25,6 +25,7 @@ import hashlib
 import itertools
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -81,6 +82,15 @@ def _version_tuple(v: str | None) -> tuple:
         return tuple(int(x) for x in str(v).split("."))
     except ValueError:
         return ()
+
+
+def _unique_circuit_reply(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BridgeError(f"Duplicate ConnectCAD result JSON key: {key}")
+        result[key] = value
+    return result
 
 
 def _validate_circuit_result(result: dict, job_id: str) -> None:
@@ -184,15 +194,52 @@ class Bridge:
     def housekeep(self, now: float | None = None) -> int:
         """Remove leftovers: results nobody read, cancelled jobs, temp files
         older than an hour; helper libraries not used for a week."""
-        with self._lock, self._jobs():
-            return self._housekeep_files(now)
+        with self._lock, self._jobs() as jobs_fd:
+            return self._housekeep_files(now, jobs_fd=jobs_fd)
 
-    def _housekeep_files(self, now: float | None = None) -> int:
+    def _housekeep_files(self, now: float | None = None, *, jobs_fd: int | None) -> int:
         now = time.time() if now is None else now
+        if jobs_fd is not None:
+            removed = self._housekeep_mac(jobs_fd, now)
+        else:
+            removed = self._housekeep_other_platforms(now)
+        self._housekept = now
+        return removed
+
+    def _housekeep_mac(self, jobs_fd: int, now: float) -> int:
         removed = 0
-        leftovers = [(self.results, "*.json"), (self.jobs, "*.cancelled")]
-        if not queue_guard.on_mac():
-            leftovers.extend(((self.results, "*.tmp"), (self.jobs, "*.tmp")))
+        with contextlib.ExitStack() as stack:
+            try:
+                folders = [(self.jobs, jobs_fd, ".cancelled", STALE_AFTER)]
+                for folder, suffix, age in ((self.results, ".json", STALE_AFTER),
+                                            (self.libdir, ".py", 7 * 86400)):
+                    try:
+                        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    except FileNotFoundError:
+                        continue
+                    stack.callback(os.close, fd)
+                    folders.append((folder, fd, suffix, age))
+                entries = [os.listdir(fd) for _, fd, _, _ in folders]
+                for folder, fd, _, _ in folders:
+                    queue_guard._same_directory(folder, fd)
+            except OSError as exc:
+                raise queue_guard.QueueError(f"Cannot inspect housekeeping directories: {exc}") from exc
+
+            for (folder, fd, suffix, age), names in zip(folders, entries):
+                for name in names:
+                    if not name.endswith(suffix) or (folder == self.libdir and Path(name).stem in self._libs):
+                        continue
+                    with contextlib.suppress(OSError):
+                        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISREG(info.st_mode) and now - info.st_mtime > age:
+                            os.unlink(name, dir_fd=fd)
+                            removed += 1
+        return removed
+
+    def _housekeep_other_platforms(self, now: float) -> int:
+        removed = 0
+        leftovers = [(self.results, "*.json"), (self.jobs, "*.cancelled"),
+                     (self.results, "*.tmp"), (self.jobs, "*.tmp")]
         for folder, pattern in leftovers:
             for p in folder.glob(pattern) if folder.is_dir() else ():
                 with contextlib.suppress(OSError):
@@ -205,7 +252,6 @@ class Bridge:
                     if p.stem not in self._libs and now - p.stat().st_mtime > 7 * 86400:
                         p.unlink()
                         removed += 1
-        self._housekept = now
         return removed
 
     # ---------------------------------------------------------------- run
@@ -227,7 +273,7 @@ class Bridge:
                     queue_guard.require_idle(self.root, jobs_fd=jobs_fd)
                 if time.time() - self._housekept > 600:
                     with contextlib.suppress(OSError):
-                        self._housekeep_files()
+                        self._housekeep_files(jobs_fd=jobs_fd)
                 job_path, created = self._publish(code, libs, check, document, allow_dialogs)
             res = self._await_result(job_path, created, timeout, circuit)
         err = res.get("error") or ""
@@ -304,7 +350,7 @@ class Bridge:
         next_probe = claimed_at + self.alive_every
         while time.monotonic() < deadline:
             if result_path.exists():
-                res = self._consume(result_path)
+                res = self._consume(result_path, circuit=circuit)
                 if circuit:
                     _validate_circuit_result(res, job_id)
                 self.bridge_version = res.get("bridge_version") or self.bridge_version
@@ -356,10 +402,15 @@ class Bridge:
             return False
         return True
 
-    def _consume(self, result_path: Path) -> dict:
+    def _consume(self, result_path: Path, *, circuit: bool = False) -> dict:
+        hook = _unique_circuit_reply if circuit else None
+        duplicate = None
         for attempt in range(5):
             try:
-                res = json.loads(result_path.read_text(encoding="utf-8"))
+                res = json.loads(result_path.read_text(encoding="utf-8"), object_pairs_hook=hook)
+                break
+            except BridgeError as exc:
+                duplicate = exc
                 break
             except (json.JSONDecodeError, OSError):  # pragma: no cover - atomic writes
                 if attempt == 4:
@@ -367,4 +418,6 @@ class Bridge:
                 time.sleep(0.02)
         with contextlib.suppress(FileNotFoundError):
             result_path.unlink()
+        if duplicate is not None:
+            raise duplicate
         return res

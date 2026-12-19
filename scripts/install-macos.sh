@@ -54,6 +54,27 @@ def queue_home(value):
     return resolved
 
 
+def _exact_home(path):
+    """Find the on-disk spelling of an already resolved home and its existing parents."""
+    exact = Path("/")
+    for index, name in enumerate(path.parts[1:], start=1):
+        candidate = exact / name
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            return exact.joinpath(*path.parts[index:])
+        if name in os.listdir(exact):
+            exact = candidate
+            continue
+        for entry in exact.iterdir():
+            if os.path.samestat(entry.lstat(), info):
+                exact = entry
+                break
+        else:
+            raise ValueError(f"Cannot verify the directory name at {candidate}")
+    return exact
+
+
 def snapshot(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -252,6 +273,9 @@ def install():
     selected = queue_home(override("VWMCP_HOME", str(user / f".vwmcp{suffix}")))
     if queue_home(str(selected)) != selected:
         raise ValueError("VWMCP_HOME does not round-trip through the bridge setting")
+    exact = _exact_home(selected)
+    if exact != selected:
+        raise ValueError(f"Noncanonical VWMCP_HOME {selected}. Use {exact}")
     env = {"VWMCP_VW_VERSION": version, "VWMCP_HOME": str(selected)}
     clients_stopped()
     with setup_lease(user):

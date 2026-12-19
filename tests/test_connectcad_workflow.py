@@ -4,10 +4,13 @@ from ast import Call, Expr, Name, literal_eval, parse
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+from importlib.util import cache_from_source
 import json
 import os
 from pathlib import Path
+import py_compile
 import sys
+from tempfile import mkdtemp
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -38,7 +41,8 @@ for module in (client, app, cc_state, connectcad_workflow, queue_guard, connectc
     origin = Path(module.__file__).resolve()
     assert origin == checkout / "src" / (module.__name__.replace(".", "/") + ".py")
     assert hashlib.sha256(origin.read_bytes()).hexdigest() == fingerprints[module.__name__]
-    assert not Path(module.__cached__).exists(), module.__cached__
+    cache = module.__spec__.cached
+    assert cache is not None and not Path(cache).exists(), cache
 connectcad.sys = SimpleNamespace(platform="darwin")
 queue_guard.on_mac = lambda: True
 
@@ -68,7 +72,8 @@ async def stdio(isolated_python, root, *, mode="", disabled=False):
     from vwmcp.tools import connectcad
 
     _, env = isolated_python
-    env = {**env, "VWMCP_HOME": str(root), "VWMCP_TOOLS_OFF": "connectcad" if disabled else ""}
+    env = {**env, "VWMCP_HOME": str(root), "VWMCP_TOOLS_OFF": "connectcad" if disabled else "",
+           "PYTHONPYCACHEPREFIX": mkdtemp(prefix="stdio-pycache-", dir=env["HOME"])}
     fingerprints = {mod.__name__: hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
                     for mod in (client, app, cc_state, connectcad_workflow, queue_guard, connectcad)}
     params = StdioServerParameters(command=sys.executable, cwd=str(_ROOT), env=env,
@@ -140,7 +145,20 @@ def menu(job, monkeypatch):
     return job
 
 
-def test_direct_stdio(isolated_python, menu):
+def test_direct_stdio(isolated_python, menu, monkeypatch):
+    from vwmcp import client
+
+    _, env = isolated_python
+    # Seed the bytecode ordinary pytest collection can leave in the inherited cache.
+    parent_cache = str(Path(env["HOME"]) / "parent-pycache")
+    env["PYTHONPYCACHEPREFIX"] = parent_cache
+    with monkeypatch.context() as parent:
+        parent.setattr(sys, "pycache_prefix", parent_cache)
+        cached = Path(cache_from_source(client.__file__))
+        assert cached.is_relative_to(parent_cache) and not cached.exists()
+        py_compile.compile(client.__file__, cfile=str(cached), doraise=True)
+    assert cached.is_file()
+
     async def scenario():
         async with stdio(isolated_python, menu.home) as client:
             schema = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}[_ACTION]

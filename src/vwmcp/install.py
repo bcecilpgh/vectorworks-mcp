@@ -110,6 +110,27 @@ def home_bytes(home: Path | str) -> tuple[Path, bytes]:
     return selected, payload
 
 
+def _exact_home(path: Path) -> Path:
+    """Find the on-disk spelling of an already resolved home and its existing parents."""
+    exact = Path("/")
+    for index, name in enumerate(path.parts[1:], start=1):
+        candidate = exact / name
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            return exact.joinpath(*path.parts[index:])
+        if name in os.listdir(exact):
+            exact = candidate
+            continue
+        for entry in exact.iterdir():
+            if os.path.samestat(entry.lstat(), info):
+                exact = entry
+                break
+        else:
+            raise RepairError(f"Cannot verify the directory name at {candidate}")
+    return exact
+
+
 def _regular_entry(path: Path):
     try:
         info = path.lstat()
@@ -207,6 +228,9 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
         original_target, original_selected, original_default = target, selected, default
         target = _mac_target(original_target)
         selected, payload = home_bytes(original_selected)
+        exact = _exact_home(selected)
+        if exact != selected:
+            raise RepairError(f"Noncanonical bridge home {selected}. Use {exact}")
         default, _ = home_bytes(original_default)
         bridge = _bridge_snapshot(target)
         setting_path = target / HOME_FILE

@@ -719,6 +719,28 @@ def test_repair_overlap_preserves_stage_tree(repair_world, destination, existing
     assert (_inventory(home), _inventory(target), selected.exists()) == before
 
 
+def test_install_requires_exact_resolved_home_spelling(repair_world):
+    home, target, _, parent = repair_world
+    parent.mkdir()
+    alias = parent.with_name(parent.name.upper())
+    if not alias.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert alias.samefile(parent)
+    selected = parent / "missing home"
+
+    with pytest.raises(install.RepairError, match="Noncanonical") as refusal:
+        install.install_plugin(target, alias / selected.name, platform="darwin")
+    assert str(selected) in str(refusal.value)
+    assert not list(home.iterdir())
+    assert not list(parent.iterdir())
+
+    install.install_plugin(target, selected, platform="darwin")
+    assert (target / install.HOME_FILE).read_text() == str(selected) + "\n"
+    assert (selected / "jobs").is_dir()
+    with cc_state._home(selected):
+        pass
+
+
 def test_stage_overlap_through_case_variant(repair_world):
     home, target, _, _ = repair_world
     served = home / ".vwmcp"

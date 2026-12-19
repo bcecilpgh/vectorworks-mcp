@@ -53,7 +53,8 @@ def embedded(tmp_path, monkeypatch):
             assert hashlib.sha256(loaded.read_bytes()).digest() == hashlib.sha256(
                 origins[loaded.name].read_bytes()).digest()
         assert runtime is not cc_runtime
-        assert runtime.__cached__ is None or not Path(runtime.__cached__).exists()
+        cache = runtime.__spec__.cached
+        assert cache is not None and not Path(cache).exists(), cache
         # Simulate a supported platform in this fixture only.
         monkeypatch.setattr(drawing, "sys", SimpleNamespace(platform="darwin"))
         yield SimpleNamespace(package=package, home=home, runtime=runtime, drawing=drawing,
@@ -158,6 +159,34 @@ def job(embedded, fake_cc_vs):
                            writes=writes, deleted=deleted, request=request, run=run, stage=stage,
                            record=record, save=save, invoke=invoke, attach=attach, tables=tables,
                            original=original, hide_circuit=hide_circuit, checked=checked)
+
+
+def switch_active_for_census(job, monkeypatch):
+    raw = job.raw
+    pinned = raw.active
+    other = raw.add_layer(raw.GetLName(pinned))
+    assert raw.GetObjectUuid(other) != raw.GetObjectUuid(pinned)
+    for endpoint in job.request["pair"].values():
+        device = raw.GetObjectByUuid(endpoint["device_uuid"])
+        raw.objects[device].update(layer=other, parent=other)
+    reads = []
+
+    def act_layer():
+        handle = other if reads else pinned
+        reads.append(handle)
+        return handle
+
+    monkeypatch.setattr(raw, "ActLayer", act_layer)
+    return reads, [pinned, other]
+
+
+def test_stage_refuses_census_on_other_layer(job, monkeypatch):
+    reads, expected = switch_active_for_census(job, monkeypatch)
+    result = job.run()
+    assert reads == expected
+    assert result["status"] == "refused" and "pinned design layer" in result["error"]
+    assert job.writes == []
+    assert list((job.home / "connectcad-live").iterdir()) == []
 
 
 def test_single_stage(job):
@@ -597,7 +626,8 @@ runtime, drawing, state = (importlib.import_module(name + "." + part)
                            for part in ("cc_runtime", "cc_drawing", "cc_state"))
 for submodule in (runtime, drawing, state):
     assert Path(submodule.__file__).resolve(strict=True).parent == package
-    assert submodule.__cached__ is None or not Path(submodule.__cached__).exists()
+    cache = submodule.__spec__.cached
+    assert cache is not None and not Path(cache).exists(), cache
 assert hashlib.sha256(Path(runtime.__file__).read_bytes()).hexdigest() == digest
 
 def interrupt(point):

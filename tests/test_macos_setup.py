@@ -138,6 +138,37 @@ def test_setup_rejects_before_effects(setup, key, value):
     assert set(home.iterdir()) == {home / "Library", code}
 
 
+def test_setup_requires_exact_resolved_home_spelling(setup):
+    root, home, desktop, code, _, stubs, env = setup
+    parent = root / "Bridge Workspace"
+    parent.mkdir()
+    alias = root / "bridge workspace"
+    if not alias.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert alias.samefile(parent)
+    selected = parent / "missing home"
+    env["VWMCP_HOME"] = str(alias / selected.name)
+    previous = desktop.read_bytes(), code.read_bytes()
+    uvx = stubs / "uvx"
+    saved_uvx = uvx.rename(stubs / "saved-uvx")
+
+    result = _run(setup)
+    assert result.returncode != 0, (result.stdout, result.stderr)
+    assert "Noncanonical" in result.stderr and str(selected) in result.stderr
+    assert (desktop.read_bytes(), code.read_bytes()) == previous
+    assert set(desktop.parent.iterdir()) == {desktop}
+    assert set(home.iterdir()) == {home / "Library", code}
+    assert not list(parent.iterdir())
+
+    saved_uvx.rename(uvx)
+    env["VWMCP_HOME"] = str(selected)
+    result = _run(setup)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(desktop.read_bytes())["mcpServers"]["vectorworks-2027"]["env"]["VWMCP_HOME"] == str(selected)
+    assert _calls(home)[-1][-1] == str(selected)
+    assert (home / "bridge-installed").is_file()
+
+
 @pytest.mark.parametrize("change", ["changed", "missing"])
 def test_setup_rejects_unqualified_wheel(setup, change):
     _, home, desktop, _, wheel, _, _ = setup

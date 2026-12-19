@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from . import cc_drawing as drawing, cc_state as state, queue_guard
 
-RUNTIME_ID = "5ee9c7ac2ffd86f4306b1d24338ba45eda05b9fb2372c34e8d9ebdf53f11a318"
+RUNTIME_ID = "05c1c3bc137135d99a0939e036d5765beb88319ee5412d518f22fbd7a060c7cc"
 
 
 _VERIFY_PHASES = {"invoking", "returned", "checking", "verified", "no_change", "drift", "unresolved"}
@@ -194,6 +194,7 @@ def _stage(vs, root, request, name_guard, package, records):
     if not drawing._nil(vs.GetObject(name)):
         raise drawing.Mismatch("The reserved worksheet name already belongs to a drawing object")
     census = drawing.scan(vs)
+    drawing.pinned_scan_layer(vs, census, pins)
     record = {
         **pins, **drawing.pair(vs, census, ids, signal),
         "stage_id": sid, "worksheet_name": name, "worksheet_uuid": None,

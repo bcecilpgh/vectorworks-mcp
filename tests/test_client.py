@@ -1,10 +1,12 @@
+import contextlib
 import json
 import threading
 
 import pytest
 import vwmcp_bridge
 
-from vwmcp.client import Bridge, BridgeError, BridgeTimeout, TriggerError
+from vwmcp import queue_guard
+from vwmcp.client import Bridge, BridgeAdmissionError, BridgeError, BridgeTimeout, TriggerError
 
 
 class FakeExecutor:
@@ -259,6 +261,93 @@ def test_housekeep_removes_old_leftovers(root, fake_vs):
     assert not old.exists() and not fresh.exists()
 
 
+@pytest.mark.parametrize("automatic", [False, True], ids=["standalone", "automatic"])
+@pytest.mark.parametrize("folder", ["results", "lib"])
+def test_mac_housekeeping_refuses_linked_directory(root, tmp_path, monkeypatch, folder, automatic):
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    bridge = make_bridge(root, lambda: pytest.fail("Unsafe queue was triggered"))
+    bridge.jobs.mkdir(parents=True)
+    cancelled = bridge.jobs / "old.cancelled"
+    preserved = tmp_path / "preserved"
+    preserved.mkdir()
+    evidence = preserved / ("old.json" if folder == "results" else "old.py")
+    for path in (cancelled, evidence):
+        path.write_text("keep")
+        os.utime(path, (1, 1))
+    (root / folder).symlink_to(preserved, target_is_directory=True)
+    listdir = os.listdir
+    preserved_stat = preserved.stat()
+
+    def list_verified(fd):
+        if isinstance(fd, int) and os.path.samestat(os.fstat(fd), preserved_stat):
+            pytest.fail("Housekeeping listed a directory through a queue link")
+        return listdir(fd)
+
+    monkeypatch.setattr(os, "listdir", list_verified)
+    with pytest.raises(BridgeAdmissionError, match=folder):
+        if automatic:
+            bridge.run("1")
+        else:
+            bridge.housekeep()
+    assert list(bridge.jobs.iterdir()) == [cancelled]
+    assert cancelled.read_text() == evidence.read_text() == "keep"
+
+
+def test_mac_housekeeping_refuses_replaced_jobs_directory(root, monkeypatch):
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    bridge = make_bridge(root, lambda: None)
+    sender = queue_guard.sender
+    former_jobs = root / "former-jobs"
+
+    @contextlib.contextmanager
+    def replace_jobs(home):
+        with sender(home) as fd:
+            bridge.jobs.rename(former_jobs)
+            bridge.jobs.mkdir()
+            cancelled = bridge.jobs / "old.cancelled"
+            cancelled.touch()
+            os.utime(cancelled, (1, 1))
+            yield fd
+
+    bridge.jobs.mkdir(parents=True)
+    locked_leftover = bridge.jobs / "locked.cancelled"
+    locked_leftover.touch()
+    os.utime(locked_leftover, (1, 1))
+    monkeypatch.setattr(queue_guard, "sender", replace_jobs)
+    with pytest.raises(BridgeAdmissionError, match="jobs"):
+        bridge.housekeep()
+    assert (bridge.jobs / "old.cancelled").is_file()
+    assert (former_jobs / locked_leftover.name).is_file()
+
+
+def test_mac_housekeeping_prunes_only_regular_stale_entries(root, tmp_path, monkeypatch):
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    bridge = make_bridge(root, lambda: None)
+    bridge.results.mkdir(parents=True)
+    bridge.libdir.mkdir()
+    now = 9 * 86400
+    regular = bridge.results / "old.json"
+    recent = bridge.libdir / "recent.py"
+    linked = bridge.results / "link.json"
+    directory = bridge.results / "directory.json"
+    library = bridge.libdir / "old.py"
+    for path, stamp in ((regular, 1), (library, 1), (recent, now - 6 * 86400)):
+        path.touch()
+        os.utime(path, (stamp, stamp))
+    preserved = tmp_path / "preserved"
+    preserved.touch()
+    os.utime(preserved, (1, 1))
+    linked.symlink_to(preserved)
+    os.utime(linked, (1, 1), follow_symlinks=False)
+    directory.mkdir()
+    os.utime(directory, (1, 1))
+
+    assert bridge.housekeep(now=now) == 2
+    assert set(bridge.results.iterdir()) == {linked, directory}
+    assert linked.is_symlink() and preserved.is_file()
+    assert list(bridge.libdir.iterdir()) == [recent]
+
+
 def test_not_claimed_message_names_mcp_listen_on_windows(root, fake_vs):
     b = make_bridge(root, lambda: None, claim_timeout=0.05)
     b.platform = "win32"
@@ -292,6 +381,35 @@ def test_circuit_rejects_invalid_result_object(root, fake_vs):
     with pytest.raises(BridgeError, match="invalid envelope"):
         bridge.run("'sent'", circuit=True)
     assert not list((root / "results").iterdir())
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["envelope", "nested"])
+@pytest.mark.parametrize("circuit", [False, True], ids=["ordinary", "circuit"])
+def test_duplicate_result_keys(root, nested, circuit):
+    from vwmcp import connectcad_workflow
+
+    replies = []
+
+    def trigger():
+        job, = bridge.jobs.glob("*.json")
+        job.unlink()
+        result = bridge.results / job.name
+        replies.append(result)
+        value = {"status": "refused", "stage_id": "stage", "error": "Fixture refusal"}
+        encoded = json.dumps(value)
+        disputed = (f'"value":{{"status":"drift",{encoded[1:]}' if nested else
+                    f'"value":{{"status":"drift"}},"value":{encoded}')
+        version = json.dumps(connectcad_workflow.EXPECTED_BRIDGE_VERSION)
+        result.write_text(f'{{"id":{json.dumps(job.stem)},"ok":true,"bridge_version":{version},{disputed}}}')
+
+    bridge = make_bridge(root, trigger)
+    if circuit:
+        reply = connectcad_workflow._submit(bridge, {"op": "verify", "stage_id": "stage"}, None)
+        assert reply["status"] == "uncertain"
+        assert "Duplicate ConnectCAD result JSON key" in reply["error"]
+    else:
+        assert bridge.run("1")["value"]["status"] == "refused"
+    assert len(replies) == 1 and not replies[0].exists()
 
 
 def test_circuit_admission_checks_locked_directory(root, monkeypatch):
