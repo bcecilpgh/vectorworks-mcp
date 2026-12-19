@@ -65,8 +65,10 @@ and versions match. Keep each registered wheel at that path. Setup checks its
 bytes, registers the exact wheel in both clients, and installs the matching
 bridge and **MCP Run Job** in the Vectorworks user Plug-ins folder. Keep
 the stdio server and installed bridge on the same home. If setup fails,
-keep the clients stopped and restore the known matching configuration and
-bridge from the backups and retained build before restarting.
+keep both clients stopped and preserve the current configuration files.
+Compare them with the matching backups if available, and merge any
+independent edits before restoring the configuration and bridge that match
+the retained build. Restart the clients after recovery.
 [ConnectCAD upgrade and rollback](#upgrade-or-roll-back-connectcad)
 
 ### 2. Put "MCP Run Job" in a menu (once, 1 minute)

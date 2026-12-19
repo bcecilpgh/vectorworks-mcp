@@ -5,7 +5,10 @@ Supply its absolute path in `VWMCP_SOURCE` and the independently captured
 digest in `VWMCP_WHEEL_SHA256`. Give each qualified wheel digest its own
 absolute path even when two builds have the same filename. Keep the wheel
 at that path. Keep both clients stopped through setup. If setup fails,
-restore the known matching configuration and bridge before restarting.
+keep both clients stopped and preserve the current configuration files.
+Compare them with the matching backups if available, and merge any
+independent edits before restoring the configuration and bridge that match
+the retained build. Restart the clients after recovery.
 [Wheel setup](../README.md#1-run-setup-with-the-matching-wheel)
 
 For manual registration, use the same wheel, Vectorworks version and

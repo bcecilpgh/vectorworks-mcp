@@ -151,10 +151,6 @@ def require_config(path, parent, expected):
 PENDING_CLI_OBSERVATION = object()
 
 
-class CLIObservationInterrupted(InterruptedError):
-    pass
-
-
 class PendingPublication(NamedTuple):
     signature: tuple
     data: bytes
@@ -213,10 +209,12 @@ def register_config(path, args, expected, changed):
     try:
         subprocess.run(args, check=True)
     finally:
+        # Let the setup signal handler run after the signature is saved.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
         try:
             changed[path] = config_entry(path)
-        except InterruptedError as exc:
-            raise CLIObservationInterrupted(*exc.args) from exc
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 def clients_stopped():
@@ -338,15 +336,12 @@ def configure(user, source, expected, server, env):
         clients_stopped()
         subprocess.run([*command, "install-plugin", "--vw-version", env["VWMCP_VW_VERSION"],
                         "--home", env["VWMCP_HOME"]], check=True)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as setup_error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         for path in reversed(changed):
             try:
                 expected = changed[path]
                 if expected is PENDING_CLI_OBSERVATION:
-                    if not isinstance(setup_error, CLIObservationInterrupted):
-                        raise RuntimeError(f"CLI configuration could not be observed: {setup_error}") from setup_error
-                    clients_stopped()
-                    expected = config_entry(path)
+                    raise RuntimeError("CLI write could not be verified. Manual recovery may be needed")
                 elif isinstance(expected, PendingPublication):
                     # A failed first observation leaves ctime unknown. Verify
                     # the written inode and content before trusting its current signature.
@@ -360,7 +355,12 @@ def configure(user, source, expected, server, env):
                         expected = current
                 write_config(path, originals[path], expected)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                action = "Use the matching backup." if path in backups else "Review the current configuration."
+                if path in backups:
+                    action = (f"Preserve the current configuration and compare it with the matching backup at "
+                              f"{backups[path]}. Merge any independent edits before restoring.")
+                else:
+                    action = ("Preserve the current configuration if present. Review its contents against the "
+                              "retained wheel and bridge before restoring a matching configuration.")
                 print(f"Could not restore {path}: {exc}. {action}", file=sys.stderr)
         raise
 
