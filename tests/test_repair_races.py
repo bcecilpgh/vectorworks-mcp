@@ -741,6 +741,176 @@ def test_install_requires_exact_resolved_home_spelling(repair_world):
         pass
 
 
+@pytest.mark.parametrize(("previous_name", "selected_name"), [
+    ("Shelf", "shelf"), ("shelf", "Shelf"), ("Shelf", "Shelf"),
+])
+@pytest.mark.parametrize("shared_queue", [False, True])
+def test_install_creates_archived_home_with_selected_spelling(
+    repair_world, previous_name, selected_name, shared_queue,
+):
+    home, target, _, _ = repair_world
+    previous_parent, selected_parent = home / previous_name, home / selected_name
+    previous = previous_parent if shared_queue else previous_parent / "A" / "data"
+    selected = selected_parent if shared_queue else selected_parent / "B" / "live"
+    install.install_plugin(target, previous, platform="darwin")
+    (previous / "retain").write_bytes(b"archived evidence")
+    archived = previous_parent.rename(home / "archived")
+    saved = _inventory(archived)
+    assert not previous.exists() and not selected.exists()
+
+    install.install_plugin(target, selected, platform="darwin")
+
+    assert (target / install.HOME_FILE).read_text() == str(selected) + "\n"
+    assert _inventory(archived) == saved
+    with cc_state._home(selected) as parent, cc_state._directory(parent, "jobs") as jobs:
+        assert os.path.samestat(os.fstat(jobs), (selected / "jobs").stat())
+    if not shared_queue:
+        assert (previous / "jobs").is_dir()
+    checks = doctor.run_checks(root=selected, **_check_options(home))
+    assert {c.name: c.ok for c in checks if c.name in ("bridge", "runtime")} == {
+        "bridge": True, "runtime": True,
+    }
+
+
+def test_shared_queue_uses_exact_selected_home_for_stage_checks(repair_world, monkeypatch):
+    _, target, _, selected = repair_world
+    install.install_plugin(target, selected, platform="darwin")
+    stale = selected.with_name(selected.name.upper())
+    if not stale.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert stale.samefile(selected)
+    with cc_state.locked(selected):
+        pass
+    stage_before = _inventory(selected)
+    (target / install.HOME_FILE).write_text(str(stale) + "\n")
+    jobs, require_idle = queue_guard.jobs, queue_guard.require_idle
+    acquired, checked = [], []
+
+    @contextlib.contextmanager
+    def record_jobs(home, **options):
+        with jobs(home, **options) as fd:
+            acquired.append(install._identity(home / "jobs"))
+            yield fd
+
+    def record_idle(home, **options):
+        require_idle(home, **options)
+        checked.append(home)
+
+    monkeypatch.setattr(queue_guard, "jobs", record_jobs)
+    monkeypatch.setattr(queue_guard, "require_idle", record_idle)
+    install.install_plugin(target, selected, platform="darwin")
+
+    assert acquired == [install._identity(selected / "jobs")]
+    assert set(checked) == {selected, stale}
+    assert (target / install.HOME_FILE).read_text() == str(selected) + "\n"
+    assert _inventory(selected) == stage_before
+
+
+@pytest.mark.parametrize("entry", ["install", "doctor-install", "doctor-prune"])
+def test_repair_refuses_late_home_spelling_change(repair_world, monkeypatch, entry):
+    home, target, previous, _ = repair_world
+    install.install_plugin(target, previous, platform="darwin")
+    parent = home / "Studio"
+    selected = parent / "Rooms" / "Working"
+    after = home / "studio" / selected.relative_to(parent)
+    (selected / "jobs").mkdir(parents=True)
+    if not after.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert after.samefile(selected)
+    stale = selected / "jobs" / "keep.cancelled"
+    stale.write_bytes(b"terminal job")
+    os.utime(stale, (1, 1))
+    before = _inventory(target.parent), _inventory(selected)
+    acquired = []
+    jobs = queue_guard.jobs
+
+    @contextlib.contextmanager
+    def rename_under_leases(home, **options):
+        with jobs(home, **options) as fd:
+            assert options["exclusive"]
+            info = os.fstat(fd)
+            acquired.append((info.st_dev, info.st_ino))
+            if len(acquired) == 2:
+                parent.rename(parent.with_name("temporary")).rename(after.parents[1])
+                assert after.samefile(selected)
+            yield fd
+
+    def unexpected_prune(*args):
+        pytest.fail("Doctor entered prune after the selected spelling changed")
+
+    monkeypatch.setattr(queue_guard, "jobs", rename_under_leases)
+    monkeypatch.setattr(doctor, "_prune", unexpected_prune)
+    if entry == "install":
+        with pytest.raises(install.RepairError, match="Noncanonical") as refusal:
+            install.install_plugin(target, selected, platform="darwin")
+        detail = str(refusal.value)
+    else:
+        if entry == "doctor-install":
+            checks, installed = doctor.fix_and_check(root=selected, **_check_options(home))
+            assert installed is None
+        else:
+            checks = doctor.run_checks(root=selected, fix=True, **_check_options(home))
+        assert any(c.name == "runtime" and c.ok is False for c in checks)
+        detail = next(c.detail for c in checks if c.name == "repair" and c.ok is False)
+    assert f"Noncanonical bridge home {selected}. Use {after}" == detail
+    assert len(acquired) == len(set(acquired)) == 2 and acquired == sorted(acquired)
+    assert (_inventory(target.parent), _inventory(after)) == before
+
+
+def test_install_refuses_wrong_jobs_spelling(repair_world):
+    _, target, _, selected = repair_world
+    (selected / "JOBS").mkdir(parents=True)
+    if not (selected / "jobs").exists():
+        pytest.skip("case-sensitive filesystem")
+    assert (selected / "jobs").samefile(selected / "JOBS")
+    before = _inventory(selected)
+    with pytest.raises(install.RepairError, match="Noncanonical ConnectCAD directory name") as refusal:
+        install.install_plugin(target, selected, platform="darwin")
+    assert str(selected / "jobs") in str(refusal.value)
+    assert not target.parent.exists() and _inventory(selected) == before
+
+
+def test_install_compares_selected_jobs_to_lease_after_idle_checks(repair_world, monkeypatch):
+    _, target, previous, selected = repair_world
+    install.install_plugin(target, previous, platform="darwin")
+    before = _inventory(target.parent)
+    require_idle = queue_guard.require_idle
+    checked = set()
+
+    def replace_after_idle(home, *, jobs_fd):
+        require_idle(home, jobs_fd=jobs_fd)
+        checked.add(home)
+        if checked == {selected, previous}:
+            jobs = selected / "jobs"
+            jobs.rename(selected / "old-jobs")
+            jobs.mkdir()
+            assert (selected / "old-jobs").is_dir() and not jobs.samefile(selected / "old-jobs")
+
+    monkeypatch.setattr(queue_guard, "require_idle", replace_after_idle)
+    with pytest.raises(install.RepairError, match="The locked jobs directory has changed"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert checked == {selected, previous} and _inventory(target.parent) == before
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_install_refuses_resolved_filesystem_root(repair_world, monkeypatch, linked):
+    home, target, _, selected = repair_world
+    if linked:
+        selected.symlink_to("/", target_is_directory=True)
+    else:
+        selected = Path("/")
+    assert install.home_bytes(selected)[0] == Path("/")
+    before = _inventory(home)
+
+    def stop_before_any_root_operations(*args):
+        pytest.fail("A root selection passed the installer preflight")
+
+    monkeypatch.setattr(install, "_exact_home", stop_before_any_root_operations)
+    with pytest.raises(install.RepairError, match="filesystem root"):
+        install.install_plugin(target, selected, platform="darwin")
+    assert _inventory(home) == before
+
+
 def test_stage_overlap_through_case_variant(repair_world):
     home, target, _, _ = repair_world
     served = home / ".vwmcp"

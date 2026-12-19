@@ -138,6 +138,26 @@ def test_setup_rejects_before_effects(setup, key, value):
     assert set(home.iterdir()) == {home / "Library", code}
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_setup_refuses_resolved_filesystem_root(setup, linked):
+    root, home, desktop, code, _, stubs, env = setup
+    selected = Path("/")
+    if linked:
+        selected = root / "root-link"
+        selected.symlink_to("/", target_is_directory=True)
+    env["VWMCP_HOME"] = str(selected)
+    # If the preflight fails open, stop before setup can take the lease.
+    (stubs / "pgrep").write_text("#!/bin/bash\nexit 0\n")
+    before = desktop.read_bytes(), code.read_bytes()
+
+    result = _run(setup)
+
+    assert result.returncode != 0 and "filesystem root" in result.stderr, result.stderr
+    assert (desktop.read_bytes(), code.read_bytes()) == before
+    assert set(home.iterdir()) == {home / "Library", code}
+    assert set(desktop.parent.iterdir()) == {desktop}
+
+
 def test_setup_requires_exact_resolved_home_spelling(setup):
     root, home, desktop, code, _, stubs, env = setup
     parent = root / "Bridge Workspace"

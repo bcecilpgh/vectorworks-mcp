@@ -131,6 +131,12 @@ def _exact_home(path: Path) -> Path:
     return exact
 
 
+def _require_exact_home(selected: Path) -> None:
+    exact = _exact_home(selected)
+    if exact != selected:
+        raise RepairError(f"Noncanonical bridge home {selected}. Use {exact}")
+
+
 def _regular_entry(path: Path):
     try:
         info = path.lstat()
@@ -228,15 +234,16 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
         original_target, original_selected, original_default = target, selected, default
         target = _mac_target(original_target)
         selected, payload = home_bytes(original_selected)
-        exact = _exact_home(selected)
-        if exact != selected:
-            raise RepairError(f"Noncanonical bridge home {selected}. Use {exact}")
+        if selected == Path("/"):
+            raise RepairError("Bridge home must name a directory below the filesystem root")
+        _require_exact_home(selected)
         default, _ = home_bytes(original_default)
         bridge = _bridge_snapshot(target)
         setting_path = target / HOME_FILE
         setting = queue_guard.setting(setting_path, default)
         served = setting[2]
-        homes = sorted({selected, served})
+        # The selected spelling takes priority for creation and shared queues.
+        homes = list(dict.fromkeys((selected, served)))
         for home in homes:
             queue_guard.require_current(home)
         _reject_overlap(target, homes)
@@ -279,6 +286,13 @@ def repair(target: Path, selected: Path, default: Path, platform: str):
             for home in homes:
                 queue_guard.require_current(home)
                 queue_guard.require_idle(home, jobs_fd=leases[home_identities[home]])
+            try:
+                with cc_state._home(selected) as parent, cc_state._directory(parent, "jobs") as fd:
+                    if not os.path.samestat(os.fstat(fd), os.fstat(leases[home_identities[selected]])):
+                        raise RepairError("The locked jobs directory has changed")
+            except cc_state.StateError as exc:
+                _require_exact_home(selected)
+                raise RepairError(f"Cannot verify selected jobs directory {selected / 'jobs'}: {exc}") from exc
             for home in lock_paths.values():
                 residue = _empty_stages(stack, home)
                 if home_identities[home] == home_identities[selected]:

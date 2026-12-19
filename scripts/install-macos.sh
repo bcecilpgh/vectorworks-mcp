@@ -269,6 +269,8 @@ def install():
     if not re.fullmatch(r"[A-Za-z0-9_-]+", server):
         raise ValueError("SERVER_NAME must contain only letters, numbers, hyphens or underscores")
     selected = queue_home(override("VWMCP_HOME", str(user / f".vwmcp{suffix}")))
+    if selected == Path("/"):
+        raise ValueError("VWMCP_HOME must name a directory below the filesystem root")
     if queue_home(str(selected)) != selected:
         raise ValueError("VWMCP_HOME does not round-trip through the bridge setting")
     exact = _exact_home(selected)
