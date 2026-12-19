@@ -127,6 +127,13 @@ def require_config(path, parent, expected):
         raise ValueError(f"Configuration file changed: {path}")
 
 
+PENDING_CLI_OBSERVATION = object()
+
+
+class CLIObservationInterrupted(InterruptedError):
+    pass
+
+
 class PendingPublication(NamedTuple):
     signature: tuple
     data: bytes
@@ -181,11 +188,14 @@ def write_config(path, data, expected, *, changed=None):
 def register_config(path, args, expected, changed):
     if config_entry(path) != expected:
         raise ValueError(f"Configuration file changed: {path}")
-    changed[path] = expected
+    changed[path] = PENDING_CLI_OBSERVATION
     try:
         subprocess.run(args, check=True)
     finally:
-        changed[path] = config_entry(path)
+        try:
+            changed[path] = config_entry(path)
+        except InterruptedError as exc:
+            raise CLIObservationInterrupted(*exc.args) from exc
 
 
 def clients_stopped():
@@ -304,11 +314,16 @@ def configure(user, source, expected, server, env):
         clients_stopped()
         subprocess.run([*command, "install-plugin", "--vw-version", env["VWMCP_VW_VERSION"],
                         "--home", env["VWMCP_HOME"]], check=True)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as setup_error:
         for path in reversed(changed):
             try:
                 expected = changed[path]
-                if isinstance(expected, PendingPublication):
+                if expected is PENDING_CLI_OBSERVATION:
+                    if not isinstance(setup_error, CLIObservationInterrupted):
+                        raise RuntimeError(f"CLI configuration could not be observed: {setup_error}") from setup_error
+                    clients_stopped()
+                    expected = config_entry(path)
+                elif isinstance(expected, PendingPublication):
                     # A failed first observation leaves ctime unknown. Verify
                     # the written inode and content before trusting its current signature.
                     with config_parent(path) as parent:
@@ -320,7 +335,7 @@ def configure(user, source, expected, server, env):
                             raise ValueError(f"Configuration file changed: {path}")
                         expected = current
                 write_config(path, originals[path], expected)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 action = "Use the matching backup." if path in backups else "Review the current configuration."
                 print(f"Could not restore {path}: {exc}. {action}", file=sys.stderr)
         raise

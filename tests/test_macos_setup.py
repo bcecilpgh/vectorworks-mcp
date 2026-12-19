@@ -380,6 +380,230 @@ def _wrap_setup_python(setup, program):
     (stubs / "python3").write_text(f'#!/bin/bash\nexec {python} -B {source} "$@"\n')
 
 
+_CLI_OBSERVATION_CUT = """
+import fcntl, os, subprocess, sys
+from pathlib import Path
+
+home = Path.home()
+code = home / ".claude.json"
+cut = os.environ["CLI_CUT"]
+effect = os.environ["CLI_EFFECT"]
+failure = os.environ["CLI_OBSERVATION_FAILURE"]
+verb = os.environ["CLI_VERB"]
+armed = False
+watching = False
+attempt = 0
+seen = home / "cli-observation-events"
+
+def record(event):
+    with seen.open("a") as log:
+        print(event, file=log)
+
+def exchange(data):
+    independent = home / "independent"
+    independent.write_bytes(data)
+    independent.replace(code)
+    (home / "independent-inode").write_text(str(code.stat().st_ino))
+
+source = sys.argv[-1]
+startup = "for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):"
+assert source.count(startup) == 1
+body, tail = source.split(startup)
+exec(body)
+real_run = subprocess.run
+real_entry = config_entry
+real_parent_check = check_config_parent
+real_stat = os.stat
+
+def run(args, *rest, **kwargs):
+    global armed
+    if armed and Path(args[0]).name == "pgrep":
+        record("pgrep " + args[-1])
+    if Path(args[0]).name != "claude" or args[1:3] != ["mcp", verb] or armed:
+        return real_run(args, *rest, **kwargs)
+    try:
+        return real_run(args, *rest, **kwargs)
+    finally:
+        if effect == "absent":
+            code.unlink()
+        if effect == "replace":
+            exchange(code.read_bytes())
+        armed = True
+
+def fault(boundary):
+    record("cut " + boundary)
+    if failure == "io-error":
+        raise PermissionError("CLI observation unavailable")
+    raise InterruptedError("CLI observation interrupted")
+
+def check_parent(path, parent):
+    if watching and attempt == 1 and path == code and cut == "parent":
+        fault(cut)
+    real_parent_check(path, parent)
+
+def inspect(name, *args, **kwargs):
+    if watching and attempt == 1 and name == code.name and cut == "stat":
+        fault(cut)
+    return real_stat(name, *args, **kwargs)
+
+def observe(path):
+    global attempt, watching
+    if not armed or path != code:
+        return real_entry(path)
+    attempt += 1
+    record(f"observation {attempt}")
+    if attempt == 2 and cut == "before-add":
+        if failure == "independent":
+            exchange(b"independent edit")
+        fault(cut)
+    if attempt == 2:
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            record("lease held")
+        else:
+            record("lease missing")
+        finally:
+            os.close(fd)
+        if failure == "repeat":
+            fault("recovery")
+        if failure == "link":
+            code.unlink()
+            code.symlink_to(home / "protected")
+    watching = True
+    try:
+        result = real_entry(path)
+    finally:
+        watching = False
+    if attempt == 1 and cut == "return":
+        fault(cut)
+    if attempt == 2 and failure == "independent":
+        exchange(b"independent edit")
+    return result
+
+subprocess.run = run
+check_config_parent = check_parent
+os.stat = inspect
+config_entry = observe
+exec(startup + tail)
+"""
+
+
+def _cut_cli_observation(setup, *, verb, cut, effect="regular", failure="none"):
+    _, _, _, _, _, _, env = setup
+    env.update(CLI_VERB=verb, CLI_CUT=cut, CLI_EFFECT=effect, CLI_OBSERVATION_FAILURE=failure)
+    _wrap_setup_python(setup, _CLI_OBSERVATION_CUT)
+
+
+def _assert_setup_aborted(setup, result, verbs, diagnostic="CLI observation interrupted"):
+    _, home, _, _, _, _, _ = setup
+    assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+    assert "Keep Claude Desktop and Claude Code closed" in result.stderr
+    assert "Almost done" not in result.stdout
+    assert not (home / "bridge-installed").exists()
+    assert [call[:3] for call in _calls(home)] == [["claude", "mcp", verb] for verb in verbs]
+    return (home / "cli-observation-events").read_text().splitlines()
+
+
+@pytest.mark.parametrize(("verbs", "cut", "effect", "missing", "command_fails"), [
+    pytest.param(("remove",), "parent", "regular", False, False, id="remove"),
+    pytest.param(("remove", "add"), "stat", "replace", False, False, id="add-after-remove"),
+    pytest.param(("add",), "return", "regular", False, False, id="add-existing"),
+    pytest.param(("add",), "stat", "replace", True, False, id="add-to-absent"),
+    pytest.param(("add",), "parent", "regular", False, True, id="add-failed-after-writing"),
+    pytest.param(("remove",), "return", "absent", False, False, id="remove-to-absence"),
+])
+def test_setup_completes_interrupted_cli_observation(setup, verbs, cut, effect, missing, command_fails):
+    _, _, desktop, code, _, _, env = setup
+    if verbs[0] == "remove":
+        code.write_bytes(b'{"mcpServers":{"vectorworks-2027":{"command":"restore-me"}}}\n')
+    if missing:
+        code.unlink()
+    if command_fails:
+        env["FAIL_REGISTRATION"] = "1"
+    original_code = None if missing else code.read_bytes()
+    original_desktop = desktop.read_bytes()
+    _cut_cli_observation(setup, verb=verbs[-1], cut=cut, effect=effect)
+
+    result = _run(setup)
+
+    events = _assert_setup_aborted(setup, result, verbs)
+    assert f"cut {cut}" in events
+    assert (code.read_bytes() if code.exists() else None) == original_code
+    assert desktop.read_bytes() == original_desktop
+    assert "Could not restore" not in result.stderr
+    assert events == ["observation 1", f"cut {cut}", "pgrep Claude", "pgrep claude",
+                      "observation 2", "lease held"]
+
+
+@pytest.mark.parametrize("failure", ["none", "independent"])
+def test_setup_keeps_observed_absence_when_pre_add_check_is_interrupted(setup, failure):
+    _, home, desktop, code, _, _, _ = setup
+    original = b'{"mcpServers":{"vectorworks-2027":{"command":"restore-me"}}}\n'
+    code.write_bytes(original)
+    original_desktop = desktop.read_bytes()
+    _cut_cli_observation(setup, verb="remove", cut="before-add", effect="absent", failure=failure)
+
+    result = _run(setup)
+
+    events = _assert_setup_aborted(setup, result, ("remove",))
+    assert events == ["observation 1", "observation 2", "cut before-add"]
+    assert desktop.read_bytes() == original_desktop
+    if failure == "independent":
+        assert code.read_bytes() == b"independent edit"
+        assert code.stat().st_ino == int((home / "independent-inode").read_text())
+        assert f"Could not restore {code}" in result.stderr
+    else:
+        assert code.read_bytes() == original
+        assert "Could not restore" not in result.stderr
+
+
+@pytest.mark.parametrize(("failure", "detail"), [
+    ("running", "Quit Claude Desktop and Claude Code"),
+    ("ambiguous", "Quit Claude Desktop and Claude Code"),
+    ("repeat", "CLI observation interrupted"),
+    ("link", "Expected a regular, non-link file"),
+    ("io-error", "CLI observation unavailable"),
+    ("independent", "Configuration file changed"),
+])
+def test_setup_preserves_code_and_restores_desktop_when_cli_rollback_is_unsafe(setup, failure, detail):
+    _, home, desktop, code, _, stubs, _ = setup
+    original_desktop = desktop.read_bytes()
+    protected = home / "protected"
+    protected.write_bytes(b"preserve this")
+    if failure in ("running", "ambiguous"):
+        exit_code = 0 if failure == "running" else 2
+        (stubs / "pgrep").write_text(
+            f'#!/bin/bash\nif [[ "$2" = claude && -f "$HOME/cli-observation-events" ]]; then exit {exit_code}; fi\nexit 1\n'
+        )
+    _cut_cli_observation(setup, verb="add", cut="return", failure=failure)
+
+    result = _run(setup)
+
+    diagnostic = detail if failure == "io-error" else "CLI observation interrupted"
+    events = _assert_setup_aborted(setup, result, ("add",), diagnostic)
+    assert events[:2] == ["observation 1", "cut return"]
+    assert desktop.read_bytes() == original_desktop
+    warning, = [line for line in result.stderr.splitlines() if line.startswith("Could not restore")]
+    assert str(code) in warning and detail in warning and "Use the matching backup" in warning
+    if failure == "link":
+        assert code.is_symlink() and code.readlink() == protected
+        assert protected.read_bytes() == b"preserve this"
+    elif failure == "independent":
+        assert code.read_bytes() == b"independent edit"
+        assert code.stat().st_ino == int((home / "independent-inode").read_text())
+    else:
+        assert code.read_bytes() == b'{"registered": true}'
+    if failure == "io-error":
+        assert events[2:] == []
+    elif failure in ("running", "ambiguous"):
+        assert events[2:] == ["pgrep Claude", "pgrep claude"]
+    else:
+        assert events[2:6] == ["pgrep Claude", "pgrep claude", "observation 2", "lease held"]
+        assert events[6:] == (["cut recovery"] if failure == "repeat" else [])
+
+
 def test_setup_refuses_config_exchanged_after_temp_sync(setup):
     _, home, desktop, code, _, _, _ = setup
     original_code = code.read_bytes()
