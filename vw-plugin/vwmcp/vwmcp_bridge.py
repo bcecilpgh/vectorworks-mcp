@@ -34,8 +34,11 @@ import sys
 import time
 import traceback
 import types
+from pathlib import Path
 
-BRIDGE_VERSION = "0.2.1"
+BRIDGE_VERSION = "0.3.0"
+CIRCUIT_API = 1
+RUNTIME_ID = "05c1c3bc137135d99a0939e036d5765beb88319ee5412d518f22fbd7a060c7cc"
 SETUP_DIALOG = 12255   # layout-dialog "setup" event (vs.SetupDialogC is not exposed in 2027)
 TIMER_MS = 100         # file poll per tick; plenty for a tiny jobs folder
 LISTEN_TITLE = "MCP Listen"
@@ -53,7 +56,22 @@ except NameError:  # pragma: no cover - exec'd without a file
 _CACHE = globals().get("_CACHE") or {"tables": None, "tables_key": None, "libs": {}}
 
 
+def _mac_queue_guard():
+    if __package__:
+        if sys.platform != "darwin":
+            return None
+        from . import queue_guard
+        if Path(queue_guard.__file__).resolve() != Path(__file__).resolve().with_name("queue_guard.py"):
+            raise ImportError("The installed bridge requires its sibling queue_guard.py")
+    else:
+        from vwmcp import queue_guard
+    return queue_guard if queue_guard.on_mac() else None
+
+
 def configured_root():
+    guard = _mac_queue_guard()
+    if guard is not None:
+        return str(guard.setting(Path(HOME_FILE), Path(DEFAULT_ROOT))[2])
     try:
         with open(HOME_FILE, encoding="utf-8") as f:
             text = f.read().strip()
@@ -256,8 +274,16 @@ def load_tables(vs_module, here=None):
     key = (tuple(os.path.getmtime(p) if os.path.isfile(p) else None for p in (tp, sp)), id(vs_module))
     if _CACHE["tables_key"] == key and _CACHE["tables"] is not None:
         return _CACHE["tables"]
+    types = (_read_json(tp) or {}).get("f") or {}
+    safety = _read_json(sp) or {}
+    tables = _table_values(vs_module, types, safety)
+    _CACHE["tables"], _CACHE["tables_key"] = tables, key
+    return tables
+
+
+def _table_values(vs_module, types, safety_classes):
     types_table = {}
-    for name, entry in (((_read_json(tp) or {}).get("f")) or {}).items():
+    for name, entry in types.items():
         codes = entry.get("t")
         if codes is None:
             continue
@@ -269,13 +295,39 @@ def load_tables(vs_module, here=None):
             continue
         types_table[name] = (codes, entry.get("a", ""))
     safety = {}
-    for reason, names in (_read_json(sp) or {}).items():
+    for reason, names in safety_classes.items():
         if reason in ("crash", "hang", "interactive"):
             for n in names:
                 safety[n] = reason
-    tables = {"types": types_table, "safety": safety}
-    _CACHE["tables"], _CACHE["tables_key"] = tables, key
-    return tables
+    return {"types": types_table, "safety": safety}
+
+
+def _fresh_checked_vs(vs_module, package):
+    """Bind the ConnectCAD wrapper to newly read and validated installed tables."""
+    from . import cc_state
+
+    try:
+        types = json.loads(cc_state.runtime_file(package / TYPES_FILE).decode("utf-8"),
+                           object_pairs_hook=cc_state._unique)["f"]
+        safety = json.loads(cc_state.runtime_file(package / SAFETY_FILE).decode("utf-8"),
+                            object_pairs_hook=cc_state._unique)
+        if not isinstance(types, dict) or not types or any(
+                not name.isidentifier() or not isinstance(entry, dict)
+                or not isinstance(entry.get("a"), str) or not isinstance(entry.get("t"), str)
+                or not set(entry["t"]) <= set(_TYPE_NAME)
+                for name, entry in types.items()):
+            raise ValueError("invalid type table")
+        policy = [safety[reason] for reason in ("crash", "hang", "interactive")]
+        if not any(policy) or any(not isinstance(names, list)
+                                  or any(not isinstance(name, str) or not name.isidentifier()
+                                         for name in names) for names in policy):
+            raise ValueError("invalid safety table")
+        tables = _table_values(vs_module, types, safety)
+        if not tables["types"]:
+            raise ValueError("no type definitions match the live API")
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        raise VSUnsafeError("Repair the installed checked bridge tables and restart Vectorworks. %s" % exc) from exc
+    return CheckedVS(vs_module, tables, allow_dialogs=False)
 
 
 # ----------------------------------------------------------------- running
@@ -303,10 +355,25 @@ def _compiled_lib(lib):
     return code
 
 
-def _execute(code, vs_module, libs=()):
+def _execute(code, vs_module, libs=(), *, dispatch=None):
     """Run code after the helper libraries; return the value: the last
     expression unless the code assigns `result`."""
+    missing = object()
+    previous = getattr(sys, "_vwmcp_bridge_execution", missing)
+    sys._vwmcp_bridge_execution = True
+    try:
+        return _execute_code(code, vs_module, libs, dispatch)
+    finally:
+        if previous is missing:
+            sys.__dict__.pop("_vwmcp_bridge_execution", None)
+        else:
+            sys._vwmcp_bridge_execution = previous
+
+
+def _execute_code(code, vs_module, libs, dispatch):
     scope = {"vs": vs_module, "__name__": "__vwmcp__"}
+    if dispatch is not None:
+        scope["_cc_dispatch"] = dispatch
     for lib in libs:
         exec(_compiled_lib(lib), scope)
     tree = ast.parse(code, "<vwmcp job>", "exec")
@@ -374,7 +441,37 @@ def _wrong_document(vs_module, want):
         name or path, want_name or want_path)
 
 
-def _run_job(job, res, out, vs_module):
+class ConnectCADAdmissionError(RuntimeError):
+    """The checked runtime refused the request before doing any staging work."""
+
+
+def _dispatch_circuit(vs_module, root, version, api, runtime_id, expected_home, request):
+    recovery = "Repair the Vectorworks MCP plug-in installation and restart Vectorworks."
+    if (version != BRIDGE_VERSION or type(api) is not int or
+            api != globals().get("CIRCUIT_API") or runtime_id != RUNTIME_ID):
+        raise ConnectCADAdmissionError(recovery + " The running bridge capability differs.")
+    if expected_home != str(root):
+        raise ConnectCADAdmissionError("The submitted ConnectCAD home differs from the locked home.")
+    try:
+        guard = _mac_queue_guard()
+        if guard is None or not __package__:
+            raise RuntimeError("ConnectCAD requires a checked macOS plug-in installation.")
+        from . import cc_runtime
+
+        package = cc_runtime.require_runtime(sys.modules[__name__], runtime_id)
+        dispatch = cc_runtime.dispatch
+        if not callable(dispatch):
+            raise RuntimeError("The loaded ConnectCAD runtime lacks dispatch.")
+        if guard.setting(package / "vwmcp_home.txt", Path(DEFAULT_ROOT))[2] != root:
+            raise RuntimeError("The installed ConnectCAD home differs from the locked home.")
+        guard.require_current(root)
+        wrapped = _fresh_checked_vs(vs_module, package)
+    except (AttributeError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ConnectCADAdmissionError(recovery + " " + str(exc)) from exc
+    return dispatch(wrapped, root, request, _wrong_document)
+
+
+def _run_job(job, res, out, vs_module, *, root=None):
     """Execute one loaded job into `res` (the checked vs, stdout captured)."""
     want = job.get("document")
     problem = _wrong_document(vs_module, want) if want else None
@@ -383,6 +480,11 @@ def _run_job(job, res, out, vs_module):
         res["never_ran"] = True
         return
     run_vs, proxy, saved_vs = vs_module, None, None
+    libs = job.get("libs") or ()
+    dispatch = None
+    if root is not None and job.get("check", True) is True and not job.get("allow_dialogs") and not libs:
+        def dispatch(version, api, runtime_id, expected_home, request):
+            return _dispatch_circuit(vs_module, root, version, api, runtime_id, expected_home, request)
     if job.get("check", True):
         try:
             tables = load_tables(vs_module)
@@ -395,7 +497,7 @@ def _run_job(job, res, out, vs_module):
         sys.modules["vs"] = proxy  # `import vs` inside the job gets the proxy too
     try:
         with contextlib.redirect_stdout(out):
-            value = _execute(job["code"], run_vs, job.get("libs") or ())
+            value = _execute(job["code"], run_vs, libs, dispatch=dispatch)
     finally:
         if proxy is not None:
             if saved_vs is None:
@@ -414,16 +516,69 @@ def _run_job(job, res, out, vs_module):
 def run_pending(root=None, vs_module=None, max_jobs=1):
     """Run up to max_jobs queued jobs. Returns the number run. `root` defaults
     to the folder named in vwmcp_home.txt beside this file, else ~/.vwmcp."""
+    guard = _mac_queue_guard()
+    if guard is None:
+        return _run_pending(configured_root() if root is None else root, vs_module, max_jobs)
+    try:
+        setting_path, default = Path(HOME_FILE), Path(DEFAULT_ROOT)
+        # Only the top-level offline harness may inject an explicit Mac home.
+        selected = None
+        if root is None or __package__:
+            selected = guard.setting(setting_path, default)
+            if root is not None and Path(root).resolve() != selected[2]:
+                raise guard.QueueError("Explicit bridge home differs from the installed setting")
+            root = selected[2]
+        with guard.sender(Path(root), create=False):
+            if selected is not None and guard.setting(setting_path, default) != selected:
+                raise guard.QueueError("Bridge home setting changed before queue claim")
+            return _run_pending(root, vs_module, max_jobs, guard)
+    except guard.JobsAbsent:
+        return 0
+    except guard.QueueBusy:
+        _queue_busy_diagnostic()
+        return 0
+    except guard.QueueError as exc:
+        _queue_diagnostic(exc)
+        return 0
+
+
+def _queue_busy_diagnostic():
+    # Vectorworks can surface script stderr as a modal error.
+    message = "Vectorworks MCP queue: Vectorworks queue is busy"
+    try:
+        import syslog
+
+        syslog.syslog(syslog.LOG_NOTICE, message)
+    except (ImportError, OSError):
+        print(message, file=sys.stderr)
+
+
+def _queue_diagnostic(exc):
+    print("Vectorworks MCP queue: %s" % exc, file=sys.stderr)
+
+
+def _run_pending(root, vs_module, max_jobs, guard=None):
     if vs_module is None:
         import vs as vs_module  # only importable inside Vectorworks
-    root = str(configured_root() if root is None else root)
+    root = str(root)
     jobs_dir = os.path.join(root, "jobs")
     results_dir = os.path.join(root, "results")
     os.makedirs(results_dir, exist_ok=True)
 
     ran = 0
     while ran < max_jobs:
-        claimed = _claim_oldest(jobs_dir)
+        if guard is None:
+            claimed = _claim_oldest(jobs_dir)
+        else:
+            try:
+                with guard.admission(Path(root), exclusive=False, canonical=True):
+                    claimed = _claim_oldest(jobs_dir)
+            except guard.QueueBusy:
+                _queue_busy_diagnostic()
+                break
+            except guard.QueueError as exc:
+                _queue_diagnostic(exc)
+                break
         if claimed is None:
             break
         ran += 1
@@ -441,7 +596,7 @@ def run_pending(root=None, vs_module=None, max_jobs=1):
                 res["error"] = "job expired before Vectorworks picked it up"
                 res["never_ran"] = True
             else:
-                _run_job(job, res, out, vs_module)
+                _run_job(job, res, out, vs_module, root=Path(root))
         except BaseException as e:  # noqa: BLE001 - report everything, never crash VW
             res["error"] = "%s: %s" % (type(e).__name__, e)
             res["traceback"] = traceback.format_exc()

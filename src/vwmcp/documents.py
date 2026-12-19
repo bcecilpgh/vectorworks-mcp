@@ -22,11 +22,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 
-from vwmcp import config
+from vwmcp import config, queue_guard
 from vwmcp.client import DEFAULT_ROOT
+from vwmcp.trigger import validate_app_literal
 
 # Addressed by name, like the job trigger, so that with two Vectorworks
 # versions installed each server talks to its own app (the bundle id
@@ -39,7 +39,6 @@ APP = config.DEFAULT_APP
 # (2026-11-20: About and Preferences stay open while scripts run).
 HELPER_WINDOWS = {"", "Window", "Fenster", "Vectorworks",
                   "About Vectorworks", "Vectorworks Preferences"}
-STATE = DEFAULT_ROOT / "document_paths.json"
 
 # Every window, visible or not: document tabs behind the front one are
 # invisible windows (live 2026-11-25 on Vectorworks 2027: the front tab is
@@ -67,10 +66,17 @@ class DocumentsError(RuntimeError):
     pass
 
 
-def _osascript(script: str, *args: str) -> str:
-    if sys.platform != "darwin":
+def _osascript(script: str, *args: str, root: Path | None = None) -> str:
+    if not queue_guard.on_mac():
         raise DocumentsError("Switching documents is only available on macOS.")
-    res = subprocess.run(["osascript", "-", *args], input=script, capture_output=True, text=True, timeout=30)
+    root = DEFAULT_ROOT if root is None else root
+    try:
+        with queue_guard.sender(root) as fd:
+            validate_app_literal(APP)
+            res = subprocess.run(["osascript", "-", *args], input=script, capture_output=True,
+                                 text=True, timeout=30, pass_fds=(fd,))
+    except (queue_guard.QueueError, ValueError) as exc:
+        raise DocumentsError(str(exc)) from exc
     if res.returncode != 0:
         raise DocumentsError(res.stderr.strip() or "osascript failed")
     return res.stdout
@@ -99,27 +105,37 @@ def parse_windows(text: str) -> dict:
     return {"documents": docs, "active": active or docs[0]}
 
 
-def load_paths() -> dict:
+def _state(root: Path | None) -> Path:
+    return Path(DEFAULT_ROOT if root is None else root) / "document_paths.json"
+
+
+def load_paths(*, root: Path | None = None) -> dict:
     try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
+        return json.loads(_state(root).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def remember(name: str, path: str) -> None:
+def remember(name: str, path: str, *, root: Path | None = None) -> None:
     """Note where a document lives (path as Vectorworks reports it)."""
     if not name or not path or not os.path.isabs(path):
         return
-    paths = load_paths()
-    if paths.get(name) != path:
-        paths[name] = path
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps(paths, ensure_ascii=False, indent=1), encoding="utf-8")
+    home = Path(DEFAULT_ROOT if root is None else root)
+    try:
+        with queue_guard.sender(home):
+            paths = load_paths(root=home)
+            if paths.get(name) != path:
+                paths[name] = path
+                state = _state(home)
+                state.parent.mkdir(parents=True, exist_ok=True)
+                state.write_text(json.dumps(paths, ensure_ascii=False, indent=1), encoding="utf-8")
+    except queue_guard.QueueError as exc:
+        raise DocumentsError(str(exc)) from exc
 
 
-def list_documents() -> dict:
-    out = parse_windows(_osascript(LIST_SCRIPT))
-    paths = load_paths()
+def list_documents(*, root: Path | None = None) -> dict:
+    out = parse_windows(_osascript(LIST_SCRIPT, root=root))
+    paths = load_paths(root=root)
     out["paths"] = {d: paths[d] for d in out["documents"] if d in paths and Path(paths[d]).exists()}
     return out
 
@@ -130,7 +146,7 @@ def _match(name: str, docs: list[str]) -> str | None:
     return next((d for d in docs if d.rsplit(".", 1)[0] == name.rsplit(".", 1)[0]), None)
 
 
-def open_document(path: str, wait: float = 60.0, poll: float = 1.0) -> dict:
+def open_document(path: str, wait: float = 60.0, poll: float = 1.0, *, root: Path | None = None) -> dict:
     """Open a .vwx file that is not open yet (`open POSIX file`, the same
     Apple Event switch_document uses) and wait until its window is in front.
     A file saved by an older Vectorworks is converted on open (the 2027
@@ -142,17 +158,17 @@ def open_document(path: str, wait: float = 60.0, poll: float = 1.0) -> dict:
         raise DocumentsError(f"{path!r} is not an absolute path to a .vwx file.")
     if not p.exists():
         raise DocumentsError(f"{p} does not exist.")
-    before = list_documents()
+    before = list_documents(root=root)
     already = _match(p.name, before["documents"])
     if already is not None:
-        out = switch_document(str(p))
+        out = switch_document(str(p), root=root)
         out["opened"] = False
         return out
-    _osascript(OPEN_SCRIPT, str(p))
+    _osascript(OPEN_SCRIPT, str(p), root=root)
     t0 = time.monotonic()
     converted = p.stem + "_v"  # an older file opens as "<name>_v2027.vwx", unsaved
     while True:
-        after = parse_windows(_osascript(LIST_SCRIPT))
+        after = parse_windows(_osascript(LIST_SCRIPT, root=root))
         target = _match(p.name, after["documents"])
         if target is None:
             target = next((d for d in after["documents"] if d.startswith(converted)), None)
@@ -160,7 +176,7 @@ def open_document(path: str, wait: float = 60.0, poll: float = 1.0) -> dict:
             out = {"active": target, "opened": True, "documents": after["documents"],
                    "seconds": round(time.monotonic() - t0, 1)}
             if target == p.name:
-                remember(target, str(p))
+                remember(target, str(p), root=root)
             else:
                 out["converted"] = True
                 out["note"] = (f"{p.name} was saved by an older Vectorworks; this is a converted, unsaved "
@@ -174,10 +190,10 @@ def open_document(path: str, wait: float = 60.0, poll: float = 1.0) -> dict:
         time.sleep(poll)
 
 
-def switch_document(name_or_path: str) -> dict:
+def switch_document(name_or_path: str, *, root: Path | None = None) -> dict:
     """Bring an open document to the front, by name (as listed) or by path.
     Verified afterwards by the front window's name."""
-    before = list_documents()
+    before = list_documents(root=root)
     docs = before["documents"]
     p = Path(name_or_path).expanduser()
     if p.suffix and p.is_absolute():
@@ -198,8 +214,8 @@ def switch_document(name_or_path: str) -> dict:
             "full path, or bring it to the front once by hand so the path is remembered.")
     if not Path(path).exists():
         raise DocumentsError(f"{path} no longer exists.")
-    _osascript(OPEN_SCRIPT, path)
-    after = parse_windows(_osascript(LIST_SCRIPT))
+    _osascript(OPEN_SCRIPT, path, root=root)
+    after = parse_windows(_osascript(LIST_SCRIPT, root=root))
     if after["active"] != target:
         raise DocumentsError(f"Asked Vectorworks to show {target!r}, but {after['active']!r} is still in "
                              "front. Is a dialog open in Vectorworks?")

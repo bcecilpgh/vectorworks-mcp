@@ -6,6 +6,7 @@ import pytest
 
 from vwmcp import vslint
 from vwmcp.tools import generic as server
+from test_calls import EMBEDDED_SOURCES
 from test_server import bridge, journal, vs  # noqa: F401  (fixtures)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +43,7 @@ def test_unknown_name_is_a_warning_and_aliases():
     assert errors == [] and "NoSuchCall" in warnings[0]
 
 
-@pytest.mark.parametrize("rel", ["src/vwmcp/vwlib.py", "vw-plugin/vwmcp/vwmcp_bridge.py"])
+@pytest.mark.parametrize("rel", EMBEDDED_SOURCES)
 def test_code_we_send_to_vectorworks_is_clean(rel):
     report = vslint.lint((ROOT / rel).read_text(encoding="utf-8"), rel)
     assert report["errors"] == [], vslint.format_report(report, rel)

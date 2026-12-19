@@ -1,474 +1,385 @@
-"""Coordinate recoverable ConnectCAD worksheet and native picker operations."""
+"""Host routing and read-only status for the checked ConnectCAD runtime."""
 
-from __future__ import annotations
+import os
+from pathlib import Path
+import stat
+from uuid import UUID
 
-from contextlib import ExitStack
-from typing import Literal
-from uuid import UUID, uuid4
+from mcp.server.mcpserver.exceptions import ToolError
 
-from vwmcp import calls
-from vwmcp.client import Bridge, BridgeError
-from vwmcp.connectcad_stage import (
-    PREPARATION_RECEIPT_VERSION,
-    StageBusy,
-    StageConflict,
-    StageError,
-    StageEvidenceConflict,
-    StageStore,
-    attempt_token,
-    document_path,
-    generation,
-    stage_signal,
-)
+from vwmcp import cc_drawing as drawing, cc_state as state, queue_guard
+from vwmcp.app import EXPECTED_BRIDGE_VERSION, EXPECTED_RUNTIME_ID
+from vwmcp.client import BridgeAdmissionError, BridgeBusy, BridgeError, BridgeTimeout, WrongDocument
 
-
-class DrawingRefusal(StageError):
-    def __init__(self, kind: str, message: str):
-        super().__init__(message)
-        self.kind = kind
-
-
-def _response(stage: dict, status: str | None = None, **details) -> dict:
-    document = stage["document"]
-    phase = stage["phase"]
-    if status is None:
-        status = {"verified": "verified_receipt", "staging": "pending_result",
-                  "cleaning": "pending_result", "authorizing": "pending_result"}.get(phase, phase)
-    fields = ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid", "circuit_number",
-              "source", "destination", "signal")
-    return {
-        "status": status, "stage_id": stage["stage_id"],
-        "document_path": document["path"], "document_name": document["name"],
-        **{name: stage[name] for name in fields if name in stage},
-        **details,
-    }
+_REPAIR = "Repair the Vectorworks MCP plug-in installation and restart Vectorworks."
+_SETTLE = ("Wait for queued work to settle, then check stage status. If the stage ID is unknown, "
+           "explicitly repeat only the identical stage request after the queue settles.")
+_NEXT = {
+    "stage_busy": "Wait for the picker to close and the queue to settle, then check stage status.",
+    "unknown_stage": "Check the stage ID and configured bridge home.",
+    "invalid": "Inspect the stage state before proceeding.",
+    "refused": "Correct the reported condition and check stage status before proceeding.",
+    "uncertain": "Wait for queued work to settle, then check stage status and inspect the drawing.",
+    "incomplete": "Inspect the worksheet and check stage status before attempting cleanup by stage ID.",
+    "cleaned": "The staging worksheet is retired. Inspect the drawing before any new edit.",
+}
+_SIGNALS = ("???", "HDMI", "LINE")
+_PHASES = {
+    "stage": set(state._NEXT_STEP),
+    "verify": {"verified", "no_change", "drift", "unresolved"},
+    "cleanup": {"cleaned"},
+}
+_SPARSE_FAILURES = {
+    "stage": {"stage_busy", "refused"},
+    "verify": {"stage_busy", "refused", "unknown_stage"},
+    "cleanup": {"stage_busy", "refused", "unknown_stage"},
+}
+_RICH_FAILURES = {
+    "stage": {"stage_busy", "uncertain"},
+    "verify": {"refused", "uncertain"},
+    "cleanup": {"refused", "incomplete"},
+}
+_STAGE_RECOVERY = ("Check stage status after jobs settle. Search the worksheet name in "
+                   "Vectorworks Resource Manager.")
+_STAGE_INSPECTION = "Inspect the drawing and search for the worksheet in Vectorworks Resource Manager."
 
 
-def _selected_pair(pair: dict) -> dict:
+def _home(bridge) -> Path:
     try:
-        return {end: {key: str(UUID(pair[end][key])) for key in ("device_uuid", "socket_uuid")}
-                for end in ("source", "destination")}
-    except (KeyError, ValueError, AttributeError, TypeError) as exc:
-        raise StageError("Provide the source and destination Device and Socket UUIDs") from exc
+        home = state._path(str(bridge.root))
+        for component in reversed((home, *home.parents)):
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(info.st_mode):
+                raise state.StateError(f"Bridge home contains a symbolic link or nondirectory: {component}")
+    except (state.StateError, OSError) as exc:
+        raise ToolError(str(exc)) from exc
+    return home
 
 
-def _drawing_payload(stage: dict) -> dict:
-    keys = (
-        "stage_id", "operation_id", "revision", "layer", "layer_uuid", "pair", "source", "destination",
-        "worksheet_name", "temporary_worksheet_name", "worksheet_uuid", "circuit_number",
-        "staging_census", "authorization_census", "circuit_uuid", "ownership_operation_id",
-        "ownership_job_id", "signal",
-    )
-    return {key: stage[key] for key in keys if key in stage}
+def _current(home):
+    if queue_guard.on_mac():
+        try:
+            queue_guard.require_current(home)
+        except queue_guard.QueueError as exc:
+            return str(exc)
+    return None
 
 
-def _has_layer_pin(payload: dict) -> bool:
-    name, value = payload.get("layer"), payload.get("layer_uuid")
-    if not isinstance(name, str) or not name or not isinstance(value, str):
-        return False
-    try:
-        token = UUID(value)
-    except ValueError:
-        return False
-    return token.int != 0 and str(token) == value
-
-
-def _matches_drawing_context(stage: dict, result: dict) -> bool:
-    return _has_layer_pin(stage) and all(result.get(key) == stage.get(key)
-                                         for key in ("document", "layer", "layer_uuid"))
-
-
-def _read(bridge: Bridge, operation: str, target: dict, stage: dict, receipt_path=None) -> dict:
-    try:
-        result = calls.call_result(
-            bridge, "connectcad_workflow_read", document={"name": target["name"]},
-            operation=operation, target_document=target, stage=_drawing_payload(stage),
-            receipt_path=str(receipt_path) if receipt_path is not None else None,
-        )["value"]
-    except (BridgeError, calls.VWError, OSError) as exc:
-        raise DrawingRefusal("context", str(exc)) from exc
-    if not isinstance(result, dict):
-        raise DrawingRefusal("context", "Vectorworks returned an unreadable drawing result")
-    if "read_failure" in result:
-        raise DrawingRefusal(result["read_failure"], result["error"])
-    if result.get("document") != target:
-        raise DrawingRefusal("context", "Vectorworks returned a different drawing identity")
-    if operation == "identify":
-        if not _has_layer_pin(result):
-            raise DrawingRefusal("context", "Vectorworks returned an unreadable design layer identity")
-    elif not _matches_drawing_context(dict(stage, document=target), result):
-        raise DrawingRefusal("context", "Vectorworks returned a different design layer identity")
+def _diagnostic(status, error, request=None):
+    result = {"status": status, "error": error, "next_step": _NEXT[status]}
+    if request and "stage_id" in request:
+        result["stage_id"] = request["stage_id"]
+    elif status == "uncertain" and request and request["op"] == "stage":
+        result["next_step"] = "Wait for queued work to settle. " + _STAGE_INSPECTION
     return result
 
 
-# Keys the native stage writer publishes only after it wrote the ownership receipt, whatever the status.
-_WORKSHEET_CLAIM_KEYS = ("worksheet_uuid", "worksheet_name", "worksheet_cells", "staging_census", "cleanup_error")
-
-
-def _owned_worksheet(stage: dict, owned: dict | None) -> str | None:
-    """Return the raw worksheet UUID that a well-formed ownership receipt names."""
-    if (not isinstance(owned, dict) or owned.get("worksheet_name") != stage["temporary_worksheet_name"]
-            or owned.get("worksheet_final_name") != stage["worksheet_name"]):
-        return None
-    value = owned.get("worksheet_uuid")
-    if not isinstance(value, str):
-        return None
-    try:
-        token = UUID(value)
-    except ValueError:
-        return None
-    # Vectorworks compares the exact GetObjectUuid string, which is canonical; UUID() also
-    # parses braces, URNs, case, hyphen and int() spellings, so accept only the canonical text.
-    return value if token.int and str(token) == value else None
-
-
-def _owned_patch(stage: dict, owned: dict | None) -> dict:
-    worksheet = _owned_worksheet(stage, owned)
-    if worksheet is None:
-        return {}
+def _known(record):
     return {
-        "worksheet_uuid": worksheet,
-        "ownership_operation_id": stage["operation_id"],
-        "ownership_job_id": stage["job_id"],
+        "stage_id": record["stage_id"],
+        "document_name": record["document"]["name"],
+        "document_path": record["document"]["path"],
+        "source": dict(record["source"]),
+        "destination": dict(record["destination"]),
+        **{key: record[key] for key in ("layer", "layer_uuid", "worksheet_name", "worksheet_uuid",
+                                       "signal", "circuit_number")},
     }
 
 
-def _matches_historical_worksheet_result(stage: dict, outcome: dict, patch: dict) -> bool:
-    """Recognize an exact result published before reservations recorded the layer UUID."""
-    if "layer_uuid" in outcome or not isinstance(stage.get("layer"), str) or not stage["layer"]:
-        return False
-    if any(outcome.get(key) != stage[key] for key in ("document", "stage_id", "layer")):
-        return False
-
-    names = (stage["worksheet_name"],)
-    if stage["verb"] == "stage":
-        uuid = patch.get("worksheet_uuid")
-        if outcome["status"] == "cleaned":
-            names += (stage["temporary_worksheet_name"],)
-        elif not isinstance(outcome.get("staging_census"), dict):
-            return False
-    else:
-        if outcome["status"] != "cleaned":
-            return False
-        uuid = stage.get("worksheet_uuid")
-
-    name = outcome.get("worksheet_name")
-    return (isinstance(uuid, str) and bool(uuid) and outcome.get("worksheet_uuid") == uuid
-            and isinstance(name, str) and bool(name) and name in names)
+def _history(record):
+    identity = record["circuit_uuid"]
+    return {} if identity is None else {"historical_circuit_uuid": identity}
 
 
-def _settle_mutation(store: StageStore, stage: dict) -> dict:
-    evidence = store.observe(stage)
-    verb = stage["verb"]
-    if evidence.state == "unresolved":
-        raise StageEvidenceConflict("The worksheet operation evidence could not be reconciled")
-    if evidence.state == "never_ran":
-        if stage["job_id"] is None:
-            return stage
-        phase = "not_staged" if verb == "stage" else stage["previous_phase"]
-        return store.settle(stage, {"phase": phase}, expected_evidence=evidence)
-    if evidence.state not in {"terminal", "quiescent"}:
-        return stage
-
-    outcome = evidence.outcome or {}
-    declared = status = outcome.get("status")
-    if verb == "stage" and evidence.state == "terminal" and (
-            not isinstance(declared, str) or declared not in ("ready", "cleaned", "not_staged", "unresolved")):
-        # A native stage terminal always declares one of these; anything else cannot consume ownership.
-        raise StageEvidenceConflict("The worksheet result has no recognized stage status")
-    patch = {"phase": "unresolved", "operation_error": outcome.get("error")}
-    if verb == "stage":
-        patch.update(_owned_patch(stage, evidence.owned))
-    if status in ("ready", "cleaned"):
-        if (("signal" in outcome) != ("signal" in stage)
-                or outcome.get("signal") != stage.get("signal")):
-            raise StageEvidenceConflict("The worksheet result signal differs from the durable reservation")
-        if "layer_uuid" not in stage:
-            if not _matches_historical_worksheet_result(stage, outcome, patch):
-                raise StageEvidenceConflict(
-                    "The historical worksheet result conflicts with the reserved drawing, layer, or worksheet"
-                )
-        elif not _matches_drawing_context(stage, outcome):
-            patch["operation_error"] = "The worksheet result lacks the pinned drawing and layer identity"
-            status = None
-    if verb == "stage":
-        # The bridge refuses with not_staged only before CreateWS, so before any receipt;
-        # keep the binding for the genuine evidence.
-        if declared == "not_staged" and evidence.owned is not None:
-            raise StageEvidenceConflict("The not_staged result conflicts with an ownership receipt")
-        owned = "worksheet_uuid" in patch
-        # A stage outcome carries any of these keys only after the bridge wrote its ownership
-        # receipt; judge the claim by the declared status, not the context downgrade, and by any key.
-        claimed = (declared in ("ready", "cleaned")
-                   or any(key in outcome for key in _WORKSHEET_CLAIM_KEYS))
-        # Keep the binding so a restored receipt can settle this exact operation later.
-        if not owned and status != "not_staged":
-            raise StageEvidenceConflict("The worksheet result lacks exact ownership evidence")
-        if claimed and (not owned or outcome.get("worksheet_uuid") != patch["worksheet_uuid"]):
-            raise StageEvidenceConflict("The worksheet result and its ownership receipt disagree")
-        if status == "not_staged":
-            patch["phase"] = "not_staged"
-        elif status == "ready" and owned:
-            if (outcome.get("worksheet_uuid") == patch["worksheet_uuid"]
-                    and outcome.get("worksheet_name") == stage["worksheet_name"]
-                    and isinstance(outcome.get("staging_census"), dict)):
-                patch.update(phase="ready", staging_census=outcome["staging_census"])
-        elif status == "cleaned" and owned and outcome.get("worksheet_uuid") == patch["worksheet_uuid"]:
-            patch["phase"] = "cleaned"
-    elif (status == "cleaned" and outcome.get("worksheet_uuid") == stage.get("worksheet_uuid")
-          and outcome.get("worksheet_name") == stage["worksheet_name"]):
-        patch["phase"] = "cleaned"
-    return store.settle(stage, patch, expected_evidence=evidence)
+def _expect(value, expected):
+    if value != expected:
+        raise ValueError("The bridge reply does not match the observed stage and operation.")
+    return expected
 
 
-def _mutate(bridge: Bridge, store: StageStore, stage: dict) -> dict:
-    operation = stage["operation_id"]
-    intent = store.evidence_path(stage["stage_id"], operation, "intent")
-    payload = _drawing_payload(stage)
-    # Pinning the prepared job advances SQLite once before the bridge binds the execution intent.
-    payload["revision"] += 1
-    error = None
+def _same_selection(record, request):
+    return (record["signal"] == request["signal"]
+            and all(record[end][key] == identity for end, endpoint in request["pair"].items()
+                    for key, identity in endpoint.items()))
+
+
+def _stage_request(record, request):
+    if (record["document"]["name"] != request["document"]["name"]
+            or not drawing.same_document(record["document"], request["document"])
+            or not _same_selection(record, request)):
+        raise ValueError("The stage reply does not match the requested drawing, signal and pair.")
+
+
+def _unused_uuid(record, identity):
+    pinned = {record["layer_uuid"], record["worksheet_uuid"], record["circuit_uuid"],
+              *record["baseline"]}
+    pinned.update(record[end][key] for end in ("source", "destination")
+                  for key in ("device_uuid", "socket_uuid"))
+    return state.valid_uuid(identity) and identity not in pinned
+
+
+def _stage_result(home, request, value):
+    sid = state._sid(value.get("stage_id"))
+    status = value["status"]
+    interrupted = False
     try:
-        calls.call_result(
-            bridge, "connectcad_circuit_job", document={"name": stage["document"]["name"]},
-            operation=stage["verb"], target_document=stage["document"], stage=payload,
-            receipt_path=str(intent), retain_result=True, **store.publication_hooks(stage),
-        )
-    except (BridgeError, calls.VWError, StageError, OSError) as exc:
-        error = str(exc)
-    current = store.get(stage["stage_id"])
-    if current["operation_id"] != operation:
-        return _response(current)
-    try:
-        if current["job_id"] is None:
-            released = store.revoke_unbound(current)
-            if released is None:
-                raise StageEvidenceConflict("The unbound worksheet operation evidence could not be reconciled")
-            current = released
+        record = state.snapshot(home, sid)
+    except state._SnapshotConflict:
+        if status != "uncertain":
+            raise
+        record = state.preparing_recovery(home, sid)
+        interrupted = True
+    if record is None:
+        raise ValueError("The bridge reply names a stage that could not be observed.")
+    if status == "stage_busy":
+        if (not drawing.same_document(record["document"], request["document"])
+                or (record["document"]["name"] == request["document"]["name"]
+                    and _same_selection(record, request))):
+            raise ValueError("The reported stage does not conflict with this request.")
+        expected = {"status": status, "error": value["error"], "phase": record["phase"],
+                    **_known(record), **_history(record)}
+        return {**_expect(value, expected), "next_step": _NEXT[status]}
+
+    _stage_request(record, request)
+    if status != "uncertain":
+        return _expect(value, state.view(home, record))
+
+    # Ownership may have been captured in Vectorworks before it reached disk.
+    # Only the recovery result can carry such a candidate.
+    expected = {"status": status, "error": value["error"], **_known(record),
+                "next_step": _STAGE_RECOVERY}
+    candidate = value.get("worksheet_uuid")
+    if (record["phase"] == "preparing" and record["worksheet_uuid"] is None
+            and _unused_uuid(record, candidate)):
+        expected["worksheet_uuid"] = candidate
+    _expect(value, expected)
+    if not interrupted:
+        return expected
+    # The committed record supplies manual search hints. The temporary and
+    # any UUID that only reached the reply cannot establish ownership.
+    hints = {key: expected[key] for key in ("stage_id", "document_name", "document_path",
+                                            "worksheet_name")}
+    if record["worksheet_uuid"] is not None:
+        hints["worksheet_uuid"] = record["worksheet_uuid"]
+    return {"status": status, "error": expected["error"], **hints,
+            "next_step": "Check stage status after jobs settle. " + _STAGE_INSPECTION}
+
+
+def _later_snapshot(home, before):
+    after = state.snapshot(home, before["stage_id"])
+    if after is not None and (
+            any(after[key] != before[key] for key in state._PINS)
+            or any(before[key] is not None and before[key] != after[key]
+                   for key in ("worksheet_uuid", "circuit_uuid"))
+            or (before["returned"] != after["returned"]
+                and before["phase"] not in ("preparing", "ready", "invoking"))
+            or (before["phase"] == "cleaning" and after != before)):
+        raise ValueError("The local stage changed immutable evidence during the operation.")
+    return after
+
+
+def _action_failure(home, request, value, before):
+    status = value["status"]
+
+    def matches(record):
+        if record is None:
+            return None
+        projection = {"status": status, "error": value["error"],
+                      **_known(record), **_history(record)}
+        if status == "refused":
+            if request["op"] == "verify" and record["phase"] not in ("preparing", "ready", "cleaning"):
+                return None
+            projection["phase"] = record["phase"]
+        elif record["worksheet_uuid"] is None:
+            return None
+        return projection if value == projection else None
+
+    # Match all public facts against a single record. The reply's reason
+    # describes the operation, independently of any stored verification error.
+    expected = matches(before)
+    if expected is None:
+        expected = matches(_later_snapshot(home, before))
+    if expected is None:
+        raise ValueError("The action diagnostic does not match an observed stage.")
+    return {**expected, "next_step": _NEXT[status]}
+
+
+def _require_retired(home, sid):
+    # An empty stage directory still represents unfinished retirement.
+    with state._home(home) as parent, state._directory(parent, state._ROOT, 0o700) as root:
+        try:
+            os.stat(sid, dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            state._root_entry(home / state._ROOT, parent, root)
         else:
-            current = _settle_mutation(store, current)
-    except StageEvidenceConflict as exc:
-        return _response(store.get(stage["stage_id"]), "unresolved", error=str(exc))
-    except StageConflict as exc:
-        return _response(store.get(stage["stage_id"]), "stage_busy", error=str(exc))
-    if current["operation_id"] == operation:
-        return _response(current, "unresolved", error=error or "The worksheet job is still unresolved")
-    message = current.get("operation_error") or error
-    return _response(current, **({"error": message} if message else {}))
+            raise ValueError("ConnectCAD stage storage still exists after the reply.")
 
 
-def stage_circuit(bridge: Bridge, store: StageStore, requested_path: str, pair: dict,
-                  signal: Literal["???", "HDMI", "LINE"] = "???") -> dict:
-    """Prepare one exact worksheet for the saved drawing and resolved endpoints."""
-    signal = stage_signal({"signal": signal})
-    key = document_path(requested_path)
-    selected = _selected_pair(pair)
-    with ExitStack() as publishing:
-        with store.admission_lock(key):
-            active = store.active(key)
-            if active:
-                if active["pair"] != selected:
-                    return _response(active, "stage_busy")
-                if stage_signal(active) != signal:
-                    return _response(active, "stage_busy", error="A different signal is already staged for this pair")
-                return _response(active)
+def _action_success(home, request, value, before):
+    status, sid = value["status"], before["stage_id"]
+    if request["op"] == "cleanup":
+        expected = _expect(value, {"status": "cleaned", **_known(before)})
+        if before["worksheet_uuid"] is None:
+            raise ValueError("Cleanup did not have observed worksheet ownership.")
+        _require_retired(home, sid)
+        return {**expected, "phase": "cleaned", "next_step": _NEXT["cleaned"]}
 
-            target = {"path": key, "name": key.rsplit("/", 1)[-1]}
+    if before["phase"] == "cleaning":
+        raise ValueError("The verify reply contradicts a stage already in cleanup.")
+    after = _later_snapshot(home, before)
+    if status != "verified":
+        if after is None or after["phase"] != status:
+            raise ValueError("The verify verdict was not observed on disk.")
+        return _expect(value, state.view(home, after))
+
+    if after is not None:
+        record = after
+        identity = after["circuit_uuid"]
+    else:
+        # The checked result can precede retirement. No local record remains
+        # to establish a first Circuit UUID independently in that case.
+        _require_retired(home, sid)
+        record = before
+        identity = before["circuit_uuid"]
+        if identity is None and _unused_uuid(before, value.get("circuit_uuid")):
+            identity = value["circuit_uuid"]
+    if identity is None or record["worksheet_uuid"] is None:
+        raise ValueError("The verify reply lacks matching worksheet and Circuit ownership.")
+    return _expect(value, {"status": "verified", "phase": "verified", **_known(record),
+                           "historical_circuit_uuid": identity, "circuit_uuid": identity,
+                           "next_step": state._NEXT_STEP["verified"]})
+
+
+def _result_value(home, request, reply, snapshot):
+    value = reply.get("value")
+    if type(value) is not dict or type(value.get("status")) is not str:
+        raise ValueError("The bridge returned an unreadable stage result.")
+    if reply.get("bridge_version") != EXPECTED_BRIDGE_VERSION:
+        raise ValueError("The stage reply came from a different bridge version.")
+    status, op = value["status"], request["op"]
+    if op != "stage" and value.get("stage_id") != request["stage_id"]:
+        raise ValueError("The stage reply identifies a different stage.")
+    if status in _PHASES[op]:
+        if op == "stage":
+            return _stage_result(home, request, value)
+        return _action_success(home, request, value, snapshot)
+
+    error = value.get("error")
+    if status not in _SPARSE_FAILURES[op] | _RICH_FAILURES[op]:
+        raise ValueError("The bridge returned an unrecognized stage result for " + op + ".")
+    if not state._text(error, single_line=False):
+        raise ValueError("The bridge returned an unreadable stage diagnostic.")
+    sparse = {"status": status, "error": error}
+    if op != "stage":
+        sparse["stage_id"] = request["stage_id"]
+    if status in _SPARSE_FAILURES[op] and value == sparse:
+        return _diagnostic(status, error, request)
+    if status in _RICH_FAILURES[op]:
+        if op == "stage":
+            return _stage_result(home, request, value)
+        return _action_failure(home, request, value, snapshot)
+    raise ValueError("The bridge returned an unexpected stage diagnostic.")
+
+
+def _submit(bridge, request: dict, document: dict, *, snapshot=None) -> dict:
+    home = str(bridge.root)
+    code = (f"_cc_dispatch({EXPECTED_BRIDGE_VERSION!r}, {state.CIRCUIT_API!r}, "
+            f"{EXPECTED_RUNTIME_ID!r}, {ascii(home)}, {ascii(request)})")
+    try:
+        result = bridge.run(code, check=True, document=document, allow_dialogs=False, circuit=True)
+    except WrongDocument as exc:
+        return _diagnostic("refused", str(exc), request)
+    except BridgeBusy as exc:
+        return _diagnostic("stage_busy", str(exc), request)
+    except BridgeAdmissionError as exc:
+        raise ToolError(str(exc)) from exc
+    except BridgeError as exc:
+        if exc.never_ran:
+            raise ToolError(str(exc)) from exc
+        diagnostic = _diagnostic("uncertain", str(exc), request)
+        if isinstance(exc, BridgeTimeout) and request["op"] == "stage":
+            diagnostic["next_step"] = _SETTLE
+        return diagnostic
+    except (OSError, ValueError) as exc:
+        return _diagnostic("uncertain", f"Could not confirm the bridge reply: {exc}", request)
+
+    if not isinstance(result, dict):
+        return _diagnostic("uncertain", "The bridge returned an unreadable reply.", request)
+    if result.get("ok") is not True:
+        error = str(result.get("error") or "The bridge returned no error detail.")
+        if error == "NameError: name '_cc_dispatch' is not defined":
+            raise ToolError(_REPAIR + " The running bridge lacks ConnectCAD dispatch.")
+        if error.startswith("ConnectCADAdmissionError: "):
+            raise ToolError(error.removeprefix("ConnectCADAdmissionError: "))
+        if result.get("never_ran") is True:
+            raise ToolError(error)
+        return _diagnostic("uncertain", error, request)
+
+    try:
+        return _result_value(Path(home), request, result, snapshot)
+    except (OSError, ValueError) as exc:
+        return _diagnostic("uncertain", str(exc), request)
+
+
+def stage_circuit(bridge, requested_path: str, pair: dict, signal="???") -> dict:
+    """Validate the request and send one checked stage job."""
+    home = _home(bridge)
+    if (problem := _current(home)) is not None:
+        return _diagnostic("refused", problem)
+    try:
+        if not state._text(requested_path) or not Path(requested_path).is_absolute():
+            raise ValueError("Give the full path of a saved Vectorworks drawing")
+        path = Path(requested_path).resolve(strict=True)
+        if not path.is_file():
+            raise ValueError("The saved drawing path must be a file")
+        state._shape(pair, {"source", "destination"}, "pair selector")
+        selected = {}
+        for end, endpoint in pair.items():
+            state._shape(endpoint, {"device_uuid", "socket_uuid"}, "endpoint selector")
             try:
-                context = _read(bridge, "identify", target, {})
-                resolved = _read(bridge, "inspect_pair", target, dict(context, pair=selected, signal=signal))
-            except DrawingRefusal as exc:
-                return {"status": "invalid_request", "error": str(exc), "document_path": key}
+                selected[end] = {key: str(UUID(value)) for key, value in endpoint.items()}
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise ValueError("Provide the source and destination Device and Socket UUIDs") from exc
+            if not all(state.valid_uuid(value) for value in selected[end].values()):
+                raise ValueError("Provide nonzero Device and Socket UUIDs")
+        if type(signal) is not str or signal not in _SIGNALS:
+            raise ValueError("Unsupported ConnectCAD signal. Use ???, HDMI or LINE.")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
 
-            stage_id, operation = uuid4().hex, uuid4().hex
-            publishing.enter_context(store.operation_lock(operation))
-            reservation = store.reserve_stage(target, selected, {
-                "stage_id": stage_id, "operation_id": operation, "verb": "stage", "signal": signal,
-                "layer": context["layer"], "layer_uuid": context["layer_uuid"], "source": resolved["source"],
-                "destination": resolved["destination"],
-                "temporary_worksheet_name": "MCP Pending " + stage_id,
-                "worksheet_name": "MCP ConnectCAD " + stage_id,
-                "circuit_number": "MCP-" + stage_id[:16].upper(),
-            })
-        if not reservation["created"]:
-            return _response(reservation["stage"])
-        return _mutate(bridge, store, reservation["stage"])
+    document = {"name": path.name, "path": str(path)}
+    return _submit(bridge, {"op": "stage", "document": document, "pair": selected, "signal": signal},
+                   {"name": path.name})
 
 
-def _reconcile(bridge: Bridge, store: StageStore, stage: dict) -> dict:
-    if stage.get("verb") not in ("stage", "cleanup") or not stage["operation_id"]:
-        return stage
-    identifier = stage["stage_id"]
-    operation = stage["operation_id"]
-    if store.withdraw_abandoned(bridge, stage).state == "unresolved":
-        raise StageEvidenceConflict("The worksheet operation evidence could not be reconciled")
+def circuit_stage_action(bridge, stage_id: str, action="status") -> dict:
+    """Observe a local snapshot or route a single verify or cleanup job."""
+    home = _home(bridge)
     try:
-        with store.operation_lock(operation):
-            current = store.get(identifier)
-            if current["operation_id"] == operation:
-                return _settle_mutation(store, current)
-            return current
-    except StageBusy:
-        return store.get(identifier)
+        state._sid(stage_id)
+        if action not in ("status", "verify", "cleanup"):
+            raise state.StateError("Unknown ConnectCAD stage action")
+    except state.StateError as exc:
+        raise ToolError(str(exc)) from exc
 
-
-def _retire_picker(store: StageStore, stage: dict, phase: str) -> dict:
-    return store.transition(stage["stage_id"], generation(stage), {
-        "phase": phase, "attempt_id": None, "operation_id": None, "picker_outcome": None,
-    })
-
-
-def _authorize(bridge: Bridge, store: StageStore, stage: dict, token: str | None) -> dict:
-    from vwmcp.connectcad_native import prepare_picker_script
-
-    if stage["phase"] != "ready":
-        return _response(stage)
-    if token is None:
-        return _response(stage, "invalid_request", error="Authorization requires a new UUIDv4 attempt ID")
-
-    identifier = stage["stage_id"]
-    launch = uuid4().hex
-    with store.operation_lock(launch):
-        pending = store.transition(identifier, generation(stage), {
-            "phase": "authorizing", "attempt_id": token, "operation_id": launch, "picker_outcome": None,
-        })
-        try:
-            result = _read(bridge, "authorize", pending["document"], pending)
-            census = result["authorization_census"]
-            if not isinstance(census, dict):
-                raise DrawingRefusal("context", "Vectorworks returned an unreadable circuit census")
-            revision = pending["revision"] + 1
-            file, receipt = prepare_picker_script(store, identifier, launch, revision)
-        except DrawingRefusal as exc:
-            released = _retire_picker(store, pending, "ready" if exc.kind == "context" else "invalid")
-            return _response(released, "retry_ready" if exc.kind == "context" else None, error=str(exc))
-        except (OSError, StageError) as exc:
-            released = _retire_picker(store, pending, "ready")
-            return _response(released, "retry_ready", error=str(exc))
-
-        current = store.transition(identifier, generation(pending), {
-            "phase": "authorized", "authorization_census": census, "launch_revision": revision,
-        })
-        return _response(current, attempt_id=token, picker_script=str(file), picker_receipt=str(receipt))
-
-
-def _read_failed_picker(store: StageStore, stage: dict, exc: DrawingRefusal) -> dict:
-    if stage["phase"] == "verified":
-        return _response(stage, "unresolved" if exc.kind == "context" else "drift", error=str(exc))
-    if exc.kind == "context" or (stage["picker_outcome"] == "submitted" and exc.kind == "drift"):
-        return _response(stage, "unresolved", error=str(exc))
-    invalid = _retire_picker(store, stage, "invalid")
-    return _response(invalid, error=str(exc))
-
-
-def _verify(bridge: Bridge, store: StageStore, stage: dict, token: str | None, outcome: str) -> dict:
-    from vwmcp.connectcad_native import picker_evidence
-
-    if stage["phase"] not in ("authorizing", "authorized", "verified"):
-        return _response(stage)
-    if token is None or token != stage["attempt_id"]:
-        return _response(stage, "invalid_request", error="Verification requires this stage's exact attempt ID")
-
-    if stage["phase"] == "verified":
-        if outcome not in (stage["picker_outcome"], "unobserved"):
-            return _response(stage, "invalid_request", error="The picker outcome was already recorded")
-        try:
-            answer = _read(bridge, "verify", stage["document"], stage)
-        except DrawingRefusal as exc:
-            return _read_failed_picker(store, stage, exc)
-        latest = store.get(stage["stage_id"])
-        if generation(latest) != generation(stage):
-            return _response(latest)
-        if answer.get("circuit_uuid") != stage["circuit_uuid"]:
-            return _response(stage, "drift", error="The verified circuit changed")
-        return _response(stage, "verified", circuit_uuid=stage["circuit_uuid"])
-
+    request = {"op": action, "stage_id": stage_id}
+    if (problem := _current(home)) is not None:
+        return _diagnostic("refused", problem, request)
     try:
-        with store.operation_lock(stage["operation_id"]):
-            current = store.get(stage["stage_id"])
-            if generation(current) != generation(stage):
-                return _response(current)
-            prior = current["picker_outcome"]
-            if prior and outcome not in (prior, "unobserved"):
-                return _response(current, "invalid_request", error="The picker outcome was already recorded")
-            observed = prior or outcome
-            if observed == "unobserved":
-                return _response(current, "unresolved", error="Observe picker closure and report its outcome")
-            if prior is None:
-                native = "unlaunched" if current["phase"] == "authorizing" else picker_evidence(store, current)
-                if native in ("invoking", "unresolved"):
-                    return _response(current, "unresolved", error="The native picker is still unobservable")
-                if observed == "submitted" and native not in ("returned", "orphaned"):
-                    return _response(current, "invalid_request", error="No exact native invocation supports submission")
-                current = store.transition(current["stage_id"], generation(current), {"picker_outcome": observed})
+        snapshot = state.snapshot(home, stage_id)
+        if snapshot is None:
+            return _diagnostic("unknown_stage", "Unknown ConnectCAD stage", request)
+        if action == "status":
+            return state.view(home, snapshot)
+    except state.StateBusy as exc:
+        return _diagnostic("stage_busy", str(exc), request)
+    except (OSError, state.StateError) as exc:
+        return _diagnostic("invalid", str(exc), request)
 
-            # An interrupted, unissued authorization never acquired a new census.
-            action = "authorize" if current["phase"] == "authorizing" else "verify"
-            try:
-                answer = _read(bridge, action, current["document"], current)
-            except DrawingRefusal as exc:
-                return _read_failed_picker(store, current, exc)
-
-            circuit = answer.get("circuit_uuid")
-            if circuit:
-                verified = store.transition(current["stage_id"], generation(current), {
-                    "phase": "verified", "circuit_uuid": circuit,
-                })
-                return _response(verified, "verified", circuit_uuid=circuit)
-            if observed == "submitted":
-                return _response(current, "unresolved", error="Submission has no verified circuit")
-            ready = _retire_picker(store, current, "ready")
-            return _response(ready, "retry_ready")
-    except StageBusy:
-        return _response(stage, "pending_result", error="The native handoff is still active")
-
-
-def _cleanup(bridge: Bridge, store: StageStore, stage: dict) -> dict:
-    if stage["phase"] not in ("ready", "verified", "invalid", "unresolved"):
-        return _response(stage)
-    if stage.get("verb") or "worksheet_uuid" not in stage:
-        return _response(stage, "unresolved", error="Worksheet ownership or quiescence is unproven")
-    if stage["phase"] == "unresolved":
-        ownership = store.evidence_path(stage["stage_id"], stage["ownership_operation_id"], "owned")
-        try:
-            _read(bridge, "inspect_sheet", stage["document"], stage, ownership)
-        except DrawingRefusal as exc:
-            return _response(stage, "unresolved", error=str(exc))
-
-    operation = uuid4().hex
-    with store.operation_lock(operation):
-        cleaning = store.transition(stage["stage_id"], generation(stage), {
-            "phase": "cleaning", "verb": "cleanup", "operation_id": operation,
-            "job_id": None, "previous_phase": stage["phase"],
-            "preparation_receipt_version": PREPARATION_RECEIPT_VERSION, "prepared_job_id": None,
-        })
-        return _mutate(bridge, store, cleaning)
-
-
-def circuit_stage_action(bridge: Bridge, store: StageStore, stage_id: str, action: str,
-                         attempt_id: str | None = None, picker_outcome: str = "unobserved") -> dict:
-    """Read status or advance a reserved ConnectCAD stage."""
-    stage = store.get(stage_id)
-    if stage is None:
-        return {"status": "invalid_request", "error": "Unknown worksheet stage"}
-    if action == "status":
-        return _response(stage)
-    if action not in ("authorize", "verify", "cleanup"):
-        return _response(stage, "invalid_request", error="Unknown worksheet stage action")
-    if picker_outcome not in ("unobserved", "cancelled_before_submit", "submitted"):
-        return _response(stage, "invalid_request", error="Unknown native picker outcome")
-    token = attempt_token(attempt_id) if attempt_id is not None else None
-    try:
-        if action != "verify" and (action == "cleanup" or stage.get("verb") == "stage"):
-            stage = _reconcile(bridge, store, stage)
-        if stage["phase"] not in ("cleaned", "not_staged") and not _has_layer_pin(stage):
-            return _response(stage, "unresolved", error="The stage lacks a pinned design layer identity")
-        if action == "verify":
-            return _verify(bridge, store, stage, token, picker_outcome)
-        if action == "authorize":
-            return _authorize(bridge, store, stage, token)
-        return _cleanup(bridge, store, stage)
-    except StageEvidenceConflict as exc:
-        return _response(store.get(stage_id), "unresolved", error=str(exc))
-    except (StageBusy, StageConflict) as exc:
-        return _response(store.get(stage_id), "stage_busy", error=str(exc))
+    # Only cleanup needs a queue-level name guard. Verify checks the locked
+    # record after it has made replay non-cleanable.
+    document = {"name": snapshot["document"]["name"]} if action == "cleanup" else None
+    return _submit(bridge, request, document, snapshot=snapshot)

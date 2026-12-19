@@ -1,10 +1,12 @@
 import ast
+from pathlib import Path
+import sys
 import threading
 
 import pytest
 import vwmcp_bridge
 
-from vwmcp import calls
+from vwmcp import calls, cc_state, connectcad_workflow, vslint
 from vwmcp.client import Bridge
 
 
@@ -66,18 +68,70 @@ def test_call_passes_the_document_to_the_job(root, fake_vs):
         calls.call(b, "current_document", document={"name": "Other"})
 
 
-def test_tracked_call_inlines_vwlib_even_when_bridge_is_warm(root, fake_vs, monkeypatch):
-    b = make_bridge(root, FakeExecutor(root, fake_vs))
-    assert calls.call(b, "current_document") == "Plot.vwx"
-    assert b.supports_libs()
+EMBEDDED_SOURCES = (
+    "src/vwmcp/vwlib.py",
+    "vw-plugin/vwmcp/vwmcp_bridge.py",
+    "src/vwmcp/queue_guard.py",
+    "src/vwmcp/cc_state.py",
+    "src/vwmcp/cc_drawing.py",
+    "src/vwmcp/cc_runtime.py",
+)
 
-    def refuse_ref(*args):
-        pytest.fail("tracked call used the prunable library cache")
 
-    monkeypatch.setattr(b, "lib_ref", refuse_ref)
-    prepared = []
-    result = calls.call_result(b, "_str", x="literal", before_prepare=prepared.append,
-                               retain_result=True)
-    assert result["value"] == "literal"
-    assert prepared == [result["id"]]
-    assert (root / "results" / f"{result['id']}.json").is_file()
+def _embedded_tree(source, label):
+    tree = ast.parse(source, filename=label, feature_version=(3, 9))
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            imports.add(node.module.split(".")[0])
+    assert imports <= sys.stdlib_module_names | {"vs", "vwmcp"}, (label, imports)
+    return tree
+
+
+def test_embedded_grammar():
+    root = Path(__file__).resolve().parents[1]
+    for rel in EMBEDDED_SOURCES:
+        _embedded_tree((root / rel).read_bytes(), rel)
+    ci = (root / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+    lint_command = ci.split("uv run vwmcp lint ", 1)[1].split("      - run:", 1)[0]
+    assert lint_command.split() == list(EMBEDDED_SOURCES)
+
+
+def test_generated_connectcad_grammar(tmp_path):
+    captured = []
+
+    class RecordingBridge:
+        root = tmp_path
+
+        def run(self, code, **kwargs):
+            captured.append((code, kwargs))
+            return {"ok": False, "error": "Test executor stopped the request"}
+
+    sid = "84185203c9d34119b2114089bf62fa56"
+    document = {"name": "Check 'quoted'.vwx"}
+    pair = {
+        end: {"device_uuid": "89ab03af-954e-4c75-b77d-257da8d5e995",
+              "socket_uuid": "a6cbb2a7-58a2-4324-8271-44b9ec41e161"}
+        for end in ("source", "destination")
+    }
+    result = connectcad_workflow._submit(RecordingBridge(), {"op": "stage", "pair": pair}, document)
+    assert result["status"] == "uncertain"
+    ((code, options),) = captured
+    assert options == {"check": True, "document": document, "allow_dialogs": False, "circuit": True}
+    tree = _embedded_tree(code, "generated stage job")
+    call = tree.body[0].value
+    assert call.func.id == "_cc_dispatch" and ast.literal_eval(call.args[-1])["pair"] == pair
+
+    launcher = cc_state.script(tmp_path, sid, tmp_path / "Plug-ins" / "vwmcp")
+    tree = _embedded_tree(launcher, "generated picker")
+    call = tree.body[-1].value
+    assert call.func.id == "_run" and ast.literal_eval(call.args[1]) == sid
+    assert {node.attr for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == "vs"} == {"AlrtDialog"}
+    lint = vslint.lint(launcher, "generated picker", year="2026", allow_dialogs=True)
+    assert lint["errors"] == [], vslint.format_report(lint, "generated picker")
+    # The bundled 2027 fallback cannot establish the native 2026 dialog signature.
+    assert all("AlrtDialog" in item["message"] for item in lint["warnings"]), lint

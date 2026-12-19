@@ -1266,3 +1266,61 @@ reverted; both censuses ended at their baselines.
   before creating a worksheet. Changing only the destination signal from
   LINE to HDMI after staging caused authorization to refuse. Cleanup removed
   the owned worksheet and preserved the original worksheet and circuit records.
+
+### ConnectCAD model profile traversal (macOS 31.7.0, build 879357)
+
+- In a disposable drawing, `FInGroup` / `NextObj` and shallow
+  `ForEachObjectInList(callback, 0, 0, first)` agreed in order. Independent
+  memberships gave counts of 6, 7, 7 and 8 as the probe added a direct group,
+  a rectangle inside that group, and a direct rectangle. Direct members
+  resolved back to the profile as their parent. Both profile walks start
+  from separately read first members.
+- The expanded walk reached the Devices. Model Socket UUIDs resolved in their
+  owners' direct profiles. The generated Sockets in the expanded walk had
+  distinct UUIDs and Device parents. Regeneration changed generated UUIDs
+  while the model UUIDs persisted through reopen. These drawing observations
+  precede qualification of the rebuilt writer.
+
+### ConnectCAD staging rebuild (2026-12-18)
+
+- On macOS Vectorworks 2026 Update 7 (31.7.0, build 879357), disposable
+  drawings had separate manual submit and Cancel runs for each of `???`,
+  `HDMI` and `LINE`. The test controller ran the returned script through
+  **Tools > Plug-ins > Run Script**. With the staged worksheet selected
+  in **Make Connections from List**, the operator clicked **OK** or
+  **Cancel**. Bridge jobs and Apple Events stayed idle until the picker
+  closed.
+- After each submit, wheel verification and MCPB replay agreed on one
+  new Circuit UUID. The two original Circuit records matched the
+  baseline. The new record had the requested signal, exact Device and
+  Socket endpoints, one attachment at each end and blank internal
+  endpoint IDs. The worksheet grew from 4 × 22 to 4 × 23 and its new
+  `Check` column said `* circuit not on drawing` despite the attachment.
+  Each Cancel returned `no_change` with no new UUID or Circuit change.
+  After cleanup and Save, Close and Open, the Circuit records and UUIDs
+  still matched verification. The worksheet was absent by name and UUID,
+  and the stage files were gone.
+- The launcher refused before opening the picker for a same-title wrong
+  file, replaced layer, changed Socket signal, edited worksheet cell or
+  missing owned worksheet. Those attempts preserved the observed
+  preconditions. A consumed script, a script from a retired stage and a
+  launcher with a mismatched plug-in runtime identity also refused.
+  The runtime mismatch used the same Vectorworks build.
+- After Cancel, separate circuit-number and socket-occupancy edits kept
+  the Circuit UUIDs but produced `drift`. Cleanup refused until the
+  drawing was restored and freshly verified. An injected read failure
+  during verification replay returned `unresolved`. An injected
+  in-process interruption left the stage at `checking` and returned
+  `uncertain`. Both blocked cleanup until fresh verification recovered
+  the same attached UUID. These replay controls exercised in-process
+  faults.
+- The expanded census found a viewport-annotation Circuit missed by the
+  ordinary query and resolved it by UUID. `NumLayers` matched the walk
+  across two design layers and one sheet layer. A referenced layer was
+  counted and caused refusal. The measured nonempty profile walks shared
+  the same group head, and an independent profile count using `NumObj`
+  remains unestablished.
+- The hidden and grouped Device controls refused both exact and
+  case-and-whitespace-normalized name collisions. Sampled External Device,
+  adapter and custom panel records established refusal cases only.
+  Their native alias lookup rules remain unestablished.

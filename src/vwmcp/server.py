@@ -70,7 +70,11 @@ def main() -> None:
         from pathlib import Path
 
         target = Path(args.target) if args.target else install.plugin_dir(args.vw_version)
-        print(install.install_plugin(target, home=args.home))
+        try:
+            installed = install.install_plugin(target, home=args.home)
+        except install.RepairError as exc:
+            raise SystemExit(f"Install refused: {exc}") from exc
+        print(installed)
         return
     mcp.run("stdio")
 

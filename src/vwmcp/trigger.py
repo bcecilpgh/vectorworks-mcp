@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from vwmcp import queue_guard
 from vwmcp.client import TriggerError
 
 from vwmcp.config import DEFAULT_APP  # noqa: F401  (re-exported for tools)
@@ -42,6 +43,11 @@ def _mac_windows(app: str) -> list:
         return screenshot.mac_windows(app)
     except Exception:  # noqa: BLE001 - the preflight never blocks on its own failure
         return []
+
+
+def validate_app_literal(app: str) -> None:
+    if not app or not app.isprintable() or '"' in app or "\\" in app:
+        raise ValueError("Invalid Vectorworks application name for AppleScript")
 
 
 def parse_etime(text: str) -> int:
@@ -72,7 +78,7 @@ class MacTrigger:
         app: str = DEFAULT_APP,
         min_uptime: float = MIN_UPTIME,
         uptime: Callable[[], float | None] | None = None,
-        spawn: Callable[[list[str]], subprocess.Popen] | None = None,
+        spawn: Callable[..., subprocess.Popen] | None = None,
         busy_grace: float = 10.0,
         poll_interval: float = 0.05,
         windows: Callable[[], list] | None = None,
@@ -84,8 +90,8 @@ class MacTrigger:
         self.windows = windows or (lambda: _mac_windows(app))
         self.titles_visible = _titles_visible
         self.spawn = spawn or (
-            lambda args: subprocess.Popen(
-                args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            lambda args, **kwargs: subprocess.Popen(
+                args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs
             )
         )
         self.busy_grace = busy_grace
@@ -114,6 +120,16 @@ class MacTrigger:
         return False
 
     def __call__(self) -> None:
+        try:
+            with queue_guard.sender(self.root, current=True) as fd:
+                self._send(fd)
+        except TriggerError:
+            raise
+        except Exception as exc:
+            raise TriggerError(str(exc)) from exc
+
+    def _send(self, fd: int | None) -> None:
+        validate_app_literal(self.app)
         up = self.uptime()
         if up is None:
             raise TriggerError(f"{self.app} is not running. Open it with a document first.")
@@ -149,8 +165,13 @@ class MacTrigger:
             f"PROCEDURE T; BEGIN DoMenuTextByName('{MENU_COMMAND}', 0); END; RUN(T);",
             encoding="utf-8",
         )
-        script = f'tell application "{self.app}" to run VectorScript (read POSIX file "{vss}")'
-        self._pending = self.spawn(["osascript", "-e", script])
+        script = (
+            'on run argv\n'
+            f'tell application "{self.app}" to run VectorScript (read POSIX file (item 1 of argv))\n'
+            'end run'
+        )
+        self._pending = self.spawn(["osascript", "-e", script, str(vss)],
+                                   pass_fds=(fd,) if fd is not None else ())
 
 
 def manual_trigger() -> None:

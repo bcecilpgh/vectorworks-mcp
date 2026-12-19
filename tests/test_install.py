@@ -1,4 +1,13 @@
-from vwmcp import app, install
+from pathlib import Path
+
+import pytest
+
+from vwmcp import app, install, queue_guard
+
+
+@pytest.fixture
+def mac_locks(monkeypatch):
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
 
 
 def test_plugin_dir_macos(tmp_path):
@@ -11,29 +20,36 @@ def test_plugin_dir_windows(tmp_path):
     assert d == tmp_path / "Nemetschek/Vectorworks/2026/Plug-ins/vwmcp"
 
 
-def test_install_writes_package_and_reports_version(tmp_path):
+def test_install_writes_package_and_reports_version(tmp_path, mac_locks):
     target = tmp_path / "Plug-ins" / "vwmcp"
-    msg = install.install_plugin(target)
-    assert (target / "vwmcp_bridge.py").read_text() == app.bundled_bridge_source()
-    assert (target / "__init__.py").exists()
+    msg = install.install_plugin(target, platform="darwin")
+    source = Path(__file__).resolve().parents[1]
+    assert (target / "vwmcp_bridge.py").read_bytes() == (source / "vw-plugin/vwmcp/vwmcp_bridge.py").read_bytes()
+    for name in ("vs_types.json", "vs_safety.json"):
+        assert (target / name).read_bytes() == (source / "src/vwmcp/data" / name).read_bytes()
+    assert (target / "__init__.py").read_bytes() == (source / "vw-plugin/vwmcp/__init__.py").read_bytes()
+    for name in ("queue_guard.py", "cc_state.py", "cc_drawing.py", "cc_runtime.py"):
+        assert (target / name).read_bytes() == (source / "src/vwmcp" / name).read_bytes()
     assert app.EXPECTED_BRIDGE_VERSION in msg
 
 
-def test_install_is_idempotent(tmp_path):
+def test_install_is_idempotent(tmp_path, mac_locks):
     target = tmp_path / "vwmcp"
-    install.install_plugin(target)
-    install.install_plugin(target)
-    assert sorted(p.name for p in target.iterdir()) == [
-        "__init__.py", "vs_safety.json", "vs_types.json", "vwmcp_bridge.py"]
+    install.install_plugin(target, platform="darwin")
+    install.install_plugin(target, platform="darwin")
+    assert {p.name for p in target.iterdir()} == {
+        "__init__.py", "queue_guard.py", "cc_state.py", "cc_drawing.py", "cc_runtime.py",
+        "vs_safety.json", "vs_types.json", "vwmcp_bridge.py",
+    }
 
 
-def test_install_writes_home_file_only_when_given(tmp_path):
+def test_install_publishes_default_explicitly_when_switching_back(tmp_path, mac_locks):
     target = tmp_path / "vwmcp"
-    msg = install.install_plugin(target, home="/Users/x/.vwmcp-2027")
-    assert (target / "vwmcp_home.txt").read_text().strip() == "/Users/x/.vwmcp-2027"
+    msg = install.install_plugin(target, home=tmp_path / ".vwmcp-2027", platform="darwin")
+    assert (target / "vwmcp_home.txt").read_text().strip() == str(tmp_path / ".vwmcp-2027")
     assert ".vwmcp-2027" in msg
-    install.install_plugin(target)  # reinstall without --home: back to the default folder
-    assert not (target / "vwmcp_home.txt").exists()
+    install.install_plugin(target, platform="darwin")  # reinstall without --home: back to the default folder
+    assert (target / "vwmcp_home.txt").read_text() == str((Path.home() / ".vwmcp").resolve()) + "\n"
 
 
 def test_plugin_dir_default_version_follows_env(monkeypatch, tmp_path):
@@ -83,7 +99,7 @@ def test_install_on_windows_explains_mcp_listen(tmp_path, monkeypatch):
     assert install.MENU_SCRIPT_LISTEN in msg
 
 
-def test_install_on_macos_does_not_mention_listen(tmp_path):
+def test_install_on_macos_does_not_mention_listen(tmp_path, mac_locks):
     msg = install.install_plugin(tmp_path / "Plug-ins" / "vwmcp", platform="darwin")
     assert "MCP Listen" not in msg
 
@@ -100,7 +116,7 @@ def test_install_on_windows_places_the_bundled_listen_command_once(tmp_path):
     assert "Listen command already present" in msg2
 
 
-def test_install_on_macos_does_not_place_the_listen_command(tmp_path):
+def test_install_on_macos_does_not_place_the_listen_command(tmp_path, mac_locks):
     target = tmp_path / "Plug-ins" / "vwmcp"
     install.install_plugin(target, platform="darwin")
     assert not (tmp_path / "Plug-ins" / "MCP Listen.vsm").exists()

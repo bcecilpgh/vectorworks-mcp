@@ -16,7 +16,7 @@ class FakeProc:
 def make(root, uptime, procs=None):
     procs = [] if procs is None else procs
 
-    def spawn(args):
+    def spawn(args, *, pass_fds):
         procs.append(args)
         return FakeProc(done=False)
 
@@ -47,6 +47,8 @@ def test_sends_menu_command_via_vectorscript_file(root):
     assert args[0] == "osascript"
     joined = " ".join(args)
     assert 'tell application "Vectorworks 2026" to run VectorScript' in joined
+    assert args[-1] == str(root / "trigger.vss")
+    assert args[-1] not in args[-2]
     vss = (root / "trigger.vss").read_text()
     assert "DoMenuTextByName('MCP Run Job', 0)" in vss
 
@@ -90,7 +92,7 @@ class SlowProc:
 
 def test_waits_briefly_for_previous_event_to_finish(root):
     procs = []
-    t = MacTrigger(root, uptime=lambda: 600, spawn=lambda a: procs.append(a) or SlowProc(),
+    t = MacTrigger(root, uptime=lambda: 600, spawn=lambda a, **kwargs: procs.append(a) or SlowProc(),
                    busy_grace=1.0, poll_interval=0.001, windows=lambda: [])
     t()
     t()  # previous proc finishes within the grace period

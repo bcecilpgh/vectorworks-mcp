@@ -1,7 +1,6 @@
 """Claude Desktop extension bundle (.mcpb): manifest and contents."""
 
 import json
-import os
 import subprocess
 import sys
 import tomllib
@@ -48,11 +47,11 @@ def test_manifest_lists_every_registered_tool_once():
         assert t["description"] and len(t["description"]) < 300
 
 
-def test_standalone_manifest_lists_connectcad():
-    env = os.environ.copy()
+def test_standalone_manifest_lists_connectcad(isolated_python):
+    _, env = isolated_python
     env.pop("VWMCP_TOOLS_OFF", None)
     output = subprocess.check_output(
-        [sys.executable, "-c", "import json, runpy, sys; "
+        [sys.executable, "-B", "-c", "import json, runpy, sys; "
          "builder = runpy.run_path(sys.argv[1]); print(json.dumps(builder['manifest']()))",
          str(ROOT / "scripts" / "build-mcpb.py")],
         env=env,
@@ -77,10 +76,12 @@ def test_bundle_contains_server_and_bridge_but_no_tests(tmp_path):
     assert {"manifest.json", "pyproject.toml", "README.md", "LICENSE", "mcpb_main.py",
             "src/vwmcp/server.py", "src/vwmcp/vwlib.py", "src/vwmcp/menu/MCP Run Job.vsm",
             "src/vwmcp/data/vs_api_2027.json", "vw-plugin/vwmcp/vwmcp_bridge.py",
-            "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_workflow.py",
-            "src/vwmcp/connectcad_native.py", "src/vwmcp/connectcad_native_job.py",
+            "src/vwmcp/tools/connectcad.py", "src/vwmcp/connectcad_workflow.py",
+            "src/vwmcp/cc_runtime.py", "src/vwmcp/cc_state.py", "src/vwmcp/cc_drawing.py", "src/vwmcp/queue_guard.py",
             "src/vwmcp/connectcad_trace.py", "skills/vectorworks-spotlight/SKILL.md",
             "skills/vectorworks-connectcad/SKILL.md"} <= names
+    assert not {"src/vwmcp/connectcad_stage.py", "src/vwmcp/connectcad_native.py",
+                "src/vwmcp/connectcad_native_job.py"} & names
     assert not any(n.startswith(("tests/", "docs/", "scripts/", ".github/")) for n in names)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
     assert manifest["version"] == build_mcpb.project_version()
@@ -105,3 +106,48 @@ def test_first_sentence_does_not_stop_at_abbreviations():
         == 'Create a class (use "-" for hierarchy, e.g. "Lighting-Truss").'
     assert first("Move objects, i.e. shift them by an offset. Revertible.") == "Move objects, i.e. shift them by an offset."
     assert first("Values are mm strings such as 1.5 m or 48 in. Second sentence.") == "Values are mm strings such as 1.5 m or 48 in."
+
+
+def test_manifest_describes_the_current_picker_workflow():
+    manifest = build_mcpb.manifest()
+    config = manifest["server"]["mcp_config"]
+    assert config["env"]["VWMCP_HOME"] == "${HOME}/.vwmcp"
+    recipe = manifest["long_description"]
+    assert "Run Script" in recipe and "separate receipts" not in recipe
+    assert "worksheet" in recipe and "verify" in recipe and "restart Vectorworks" in recipe
+
+
+def test_package_parity(tmp_path):
+    out = build_mcpb.build(tmp_path)
+    expected_sources = {
+        path.relative_to(ROOT).as_posix(): path.read_bytes()
+        for folder in ("src/vwmcp", "vw-plugin/vwmcp", "skills")
+        for path in (ROOT / folder).rglob("*")
+        if path.is_file() and path.suffix != ".pyc"
+        and path.name != ".DS_Store" and "__pycache__" not in path.parts
+    }
+    expected_sources.update({name: (ROOT / name).read_bytes()
+                             for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE", "mcpb_main.py")})
+    removed_members = {"src/vwmcp/" + module + ".py" for module in
+                       ("connectcad_stage", "connectcad_native", "connectcad_native_job")}
+    with zipfile.ZipFile(out) as archive:
+        members = archive.namelist()
+        assert len(members) == len(set(members))
+        assert removed_members.isdisjoint(members)
+        assert set(members) == expected_sources.keys() | {"manifest.json"}
+        for name, expected in expected_sources.items():
+            assert archive.read(name) == expected, name
+
+
+def test_bundled_upgrade_instructions_preserve_evidence_first(tmp_path):
+    out = build_mcpb.build(tmp_path)
+    with zipfile.ZipFile(out) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        summary = manifest["long_description"]
+        before_repair, _, _ = summary.partition("check the Vectorworks MCP setup")
+        assert "Before any recovery call" in before_repair and "private offline snapshot" in before_repair
+        assert "this bundle's README.md" in summary
+        assert "documentation" not in manifest
+        readme = archive.read("README.md").decode("utf-8")
+        assert "## Upgrade or roll back ConnectCAD" in readme
+        assert "Before any recovery call" in readme

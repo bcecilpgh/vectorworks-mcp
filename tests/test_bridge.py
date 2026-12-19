@@ -1,6 +1,8 @@
 import json
 import time
 
+import pytest
+
 import vwmcp_bridge as bridge
 
 
@@ -100,7 +102,11 @@ def test_corrupt_job_file_does_not_wedge_the_queue(root, fake_vs):
     assert list((root / "jobs").iterdir()) == []
 
 
-def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypatch):
+@pytest.mark.parametrize("mac", [True, False])
+def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypatch, mac):
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: mac)
     other = tmp_path / "vwmcp-2027"
     monkeypatch.setattr(bridge, "HOME_FILE", str(tmp_path / "vwmcp_home.txt"))
     assert bridge.configured_root() == bridge.DEFAULT_ROOT
@@ -110,14 +116,16 @@ def test_root_comes_from_home_file_beside_the_bridge(tmp_path, fake_vs, monkeypa
     assert bridge.run_pending(vs_module=fake_vs) == 1
     assert read_result(other, "h1")["value"] == "from 2027"
     (tmp_path / "vwmcp_home.txt").write_text("~/.vwmcp-x\n")
-    assert bridge.configured_root().endswith("/.vwmcp-x") and "~" not in bridge.configured_root()
+    if mac:
+        with pytest.raises(queue_guard.QueueError, match="absolute"):
+            bridge.configured_root()
+    else:
+        assert bridge.configured_root().endswith("/.vwmcp-x") and "~" not in bridge.configured_root()
 
 
 # ---------------------------------------------------------------- checked vs
 
 import types
-
-import pytest
 
 
 def _fn(doc, impl=None):
@@ -253,7 +261,8 @@ def test_missing_tables_mean_no_checking(root, typed_vs, monkeypatch, tmp_path):
 
 def test_bridge_version_matches_what_the_server_expects():
     from vwmcp import app
-    assert bridge.BRIDGE_VERSION == app.EXPECTED_BRIDGE_VERSION == "0.2.1"
+    assert bridge.BRIDGE_VERSION == app.EXPECTED_BRIDGE_VERSION == "0.3.0"
+    assert type(bridge.CIRCUIT_API) is int and bridge.CIRCUIT_API == 1
 
 
 # ------------------------------------------------- document guard, libraries
@@ -339,3 +348,58 @@ def test_result_carries_claimed_at(root, fake_vs):
     write_job(root, "t1", "1")
     bridge.run_pending(root, vs_module=fake_vs)
     assert read_result(root, "t1")["claimed_at"] > 0
+
+
+@pytest.mark.parametrize("where", ("library", "eval", "statement", "unchecked", "nested", "raise"))
+@pytest.mark.parametrize("previous", (False, True), ids=("missing", "previous"))
+def test_execution_marker(fake_vs, monkeypatch, where, previous):
+    import io
+    import sys
+
+    key = "_vwmcp_bridge_execution"
+    original = object()
+    if previous:
+        monkeypatch.setattr(sys, key, original, raising=False)
+    else:
+        monkeypatch.delattr(sys, key, raising=False)
+    observed = []
+    fake_vs.observe = lambda: observed.append(getattr(sys, key, None) is True)
+    check = where != "unchecked"
+    libs = []
+    code = "vs.observe()"
+    if where == "library":
+        code = "None"
+        libs.append({"src": "vs.observe()"})
+    if where == "statement":
+        code = "_ = vs.observe()"
+    if where == "raise":
+        code += "\nraise ValueError('probe')"
+    if where == "nested":
+        fake_vs.nested = lambda: bridge._execute("vs.observe()", fake_vs)
+        code = "vs.nested(); vs.observe()"
+    job = {"code": code, "check": check, "libs": libs}
+    if where == "raise":
+        with pytest.raises(ValueError, match="probe"):
+            bridge._run_job(job, {}, io.StringIO(), fake_vs)
+    else:
+        bridge._run_job(job, {}, io.StringIO(), fake_vs)
+    assert observed == ([True, True] if where == "nested" else [True])
+    if previous:
+        assert getattr(sys, key) is original
+    else:
+        assert not hasattr(sys, key)
+
+
+def test_explicit_top_level_dispatch_requires_installed_package(root, fake_vs, tmp_path, monkeypatch):
+    from vwmcp import queue_guard
+
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    setting = tmp_path / "vwmcp_home.txt"
+    setting.write_text(str(root) + "\n")
+    monkeypatch.setattr(bridge, "HOME_FILE", str(setting))
+    code = f"_cc_dispatch({bridge.BRIDGE_VERSION!r}, {bridge.CIRCUIT_API}, {bridge.RUNTIME_ID!r}, {str(root)!r}, {{}})"
+    write_job(root, "explicit", code)
+    assert bridge.run_pending(root=root, vs_module=fake_vs) == 1
+    result = read_result(root, "explicit")
+    assert result["ok"] is False and "checked macOS plug-in installation" in result["error"]
+    assert not (root / "connectcad-live").exists() and fake_vs.calls == []

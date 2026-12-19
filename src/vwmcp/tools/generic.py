@@ -73,9 +73,12 @@ def vw_ping() -> dict:
     }
     warnings = []
     if out["bridge_version"] != app.EXPECTED_BRIDGE_VERSION:
+        from vwmcp import install
+
         warnings.append(
             f"Installed bridge is {out['bridge_version']}, server expects "
-            f"{app.EXPECTED_BRIDGE_VERSION}. Run `vwmcp install-plugin` and retry."
+            f"{app.EXPECTED_BRIDGE_VERSION}. "
+            + install.repair_action(app.get_bridge().root, config.VW_VERSION)
         )
     major = int(out["vectorworks_version"].split(".")[0])
     if major not in app.TESTED_VW_MAJORS:
@@ -87,7 +90,7 @@ def vw_ping() -> dict:
     if warnings:
         out["warning"] = " ".join(warnings)
     try:
-        out["documents"] = documents.list_documents()["documents"]
+        out["documents"] = documents.list_documents(root=app.get_bridge().root)["documents"]
     except Exception as e:  # noqa: BLE001  (AppleScript trouble must not fail a ping)
         out["documents_error"] = str(e)
     return out
@@ -96,17 +99,18 @@ def vw_ping() -> dict:
 @mcp.tool(annotations=WRITE)
 def vw_doctor(
     fix: Annotated[bool, Field(description=(
-        "False (default): only report. True: also remove stale job and result files and, when "
-        "the bridge is missing or outdated, install it into the user's Vectorworks Plug-ins "
-        "folder (the only file written outside this server's own folder); Vectorworks must "
-        "then be restarted once."))] = False,
+        "False (default): report only. True: repair the idle job home and install a "
+        "matching bridge if needed. Settle jobs and stages and close the picker first. "
+        "Restart Vectorworks after installation."))] = False,
 ) -> dict:
     """Check this Vectorworks MCP setup on this Mac without touching Vectorworks.
 
     Checks: bridge installed in the right Plug-ins folder and up to date (with
-    its check tables), the 'MCP Run Job' command file present, Claude Desktop /
-    Claude Code configured for this Vectorworks version, Vectorworks running,
-    stale job files, recent log errors. Returns {ok, checks: [{name, ok
+    the runtime helpers and check tables), the 'MCP Run Job' command file, Claude
+    settings, process, queue activity, stage storage, stale files and logs.
+    On macOS fix can also retire verified empty stage folders at idle. Use the matching bridge home and
+    follow the offline cutover instructions before upgrading an old home.
+    Returns {ok, checks: [{name, ok
     (true / false / null = could not check here), detail, fix}], next_step,
     installed?}. Use it first when vw_ping fails; vw_ping is the live test
     that this one deliberately does not do. Not checked here: whether 'MCP Run
@@ -114,23 +118,24 @@ def vw_doctor(
     from vwmcp import doctor, install
 
     root = app.get_bridge().root
-    checks = doctor.run_checks(root=root, fix=fix)
+    checks, installed = doctor.fix_and_check(root) if fix else (doctor.run_checks(root=root), None)
     out: dict[str, Any] = {}
-    bridge = next((c for c in checks if c.name == "bridge"), None)
-    if fix and bridge is not None and bridge.ok is False:
-        target = install.plugin_dir(config.VW_VERSION)
-        out["installed"] = install.install_plugin(target, home=root)
-        checks = doctor.run_checks(root=root, fix=False)
+    if installed is not None:
+        out["installed"] = installed
     out["ok"] = all(c.ok is not False for c in checks)
     out["checks"] = [{"name": c.name, "ok": c.ok, "detail": c.detail, "fix": c.fix} for c in checks]
-    if "installed" in out:
-        out["next_step"] = (f"Bridge installed. {install.MENU_STEP} Quit and reopen Vectorworks so it "
-                            "loads the command, then call vw_ping.")
+    failure = next((c for name in ("runtime", "bridge", "repair") for c in checks
+                    if c.name == name and c.ok is False), None)
+    if installed is not None:
+        restart = (f"Bridge installed. {install.MENU_STEP} Quit and reopen Vectorworks so it "
+                   "loads the command.")
+        out["next_step"] = f"{restart} Then call vw_ping." if out["ok"] else restart
+        if failure is not None:
+            out["next_step"] += f" {failure.fix or failure.detail}"
+    elif failure is not None:
+        out["next_step"] = failure.fix or failure.detail
     elif not out["ok"]:
-        out["next_step"] = ("Apply the fix lines above; vw_doctor(fix=True) installs a missing or "
-                            "outdated bridge and removes stale files. Not checked here: whether "
-                            "'MCP Run Job' is in a menu and the macOS Automation permission "
-                            "(vw_ping tests those).")
+        out["next_step"] = install.repair_action(root, config.VW_VERSION)
     else:
         out["next_step"] = "Setup looks fine. If vw_ping still fails, check vw_screenshot for a dialog in front."
     return out
@@ -283,11 +288,11 @@ def vw_lint(
     return report
 
 
-def _remember_active() -> None:
+def _remember_active(root: Path) -> None:
     """Note the active document's path (Vectorworks' AppleScript doesn't report it)."""
     try:
         info = vw("document_info")
-        documents.remember(info.get("name", ""), info.get("path", ""))
+        documents.remember(info.get("name", ""), info.get("path", ""), root=root)
     except Exception:
         pass  # a dialog may be open; listing still works without it
 
@@ -296,15 +301,16 @@ def _remember_active() -> None:
 def vw_list_documents() -> dict:
     """List the documents open in Vectorworks, front to back, and which one is active.
 
-    Read-only; asks macOS from outside Vectorworks (no job, no Accessibility
-    permission). Returns {documents: [names], active, paths: {name: path}}
-    for the paths this server has learned. Every other tool works on the
+    Read-only. Asks macOS for the window list without Accessibility permission.
+    A best-effort document_info job learns the active document's path. Returns
+    {documents: [names], active, paths: {name: path}} for the paths this server has learned. Every other tool works on the
     active document, so call this at session start and before writes; switch
     with vw_switch_document. Fails with "No document is open" when only the
     start screen shows."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        return documents.list_documents()
+        return documents.list_documents(root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
 
@@ -322,12 +328,13 @@ def vw_switch_document(
     afterwards by reading the front window's name. All other tools act on the
     active document, so use this before writing when vw_list_documents shows
     the wrong one in front. Returns {active, switched, documents}."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        out = documents.switch_document(name)
+        out = documents.switch_document(name, root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
-    _remember_active()
+    _remember_active(root)
     return out
 
 
@@ -347,12 +354,13 @@ def vw_open_document(
     converted in memory on open (it stays unsaved until the user saves it).
     Other open documents stay open. Returns {active, opened, documents,
     seconds}; fails with what is in front when the window does not appear."""
-    _remember_active()
+    root = app.get_bridge().root
+    _remember_active(root)
     try:
-        out = documents.open_document(path, wait=wait)
+        out = documents.open_document(path, wait=wait, root=root)
     except documents.DocumentsError as e:
         raise ToolError(str(e)) from e
-    _remember_active()
+    _remember_active(root)
     return out
 
 
@@ -585,7 +593,7 @@ def vw_document_info() -> dict:
     document), units: {display_name, area_name}, active_layer, active_class,
     layer_count, class_count, selection_count}. Use it to confirm which
     document a write will land in;
-    vw_list_documents lists all open documents without a job."""
+    vw_list_documents lists all open documents."""
     return vw("document_info")
 
 
@@ -774,7 +782,9 @@ def vw_revert_last(
     objects); such an entry blocks stepping further back. Use this instead of
     Cmd-Z, which merges consecutive scripted edits. To remove an owned
     ConnectCAD worksheet, call vw_connectcad_circuit_stage with
-    action="cleanup". That workflow uses its own stage receipts.
+    action="cleanup" and its stage ID once eligible. Use Vectorworks to edit
+    or remove the Circuit by its verified UUID. This tool can reach earlier
+    journaled edits.
     Returns {reverted_tool,
     ...what was restored or deleted, note?}."""
     app.require_document(document)

@@ -37,18 +37,17 @@ before changing anything that touches Vectorworks.
   helper, annotations. `drawing.py` (2026-11-17): libraries, plug-in objects,
   layers/classes, move/delete, view; live-tested the same day (vs-notes
   "Drawing tools").
-- `src/vwmcp/tools/connectcad.py`: schematic inventory (devices, profile
-  sockets, circuits with recorded endpoints), bounded read-only tracing via
-  `connectcad_trace.py`, and the one-circuit worksheet lifecycle (stage,
-  authorize, verify, cleanup). Tool group `connectcad`. Circuit staging takes
-  `???` by default or explicit `signal="HDMI"` or `signal="LINE"` on macOS
-  Vectorworks 2026 Update 7 (build 879357). Both unused OUT and IN sockets
-  must exactly match the requested signal. The saved drawing must be at
-  the top level with both devices on the pinned active design layer. The
-  write census admits Generic and VideoDA Devices and refuses referenced
-  layers, viewports, External devices, and unclassified plug-in objects
-  anywhere in the drawing. The coordinator uses `connectcad_stage.py` for
-  private stage state and protected job receipts under `VWMCP_HOME`.
+- `src/vwmcp/tools/connectcad.py`: schematic inventory, bounded read-only
+  tracing via `connectcad_trace.py`, and the one-circuit worksheet lifecycle.
+  Tool group `connectcad`. `connectcad_workflow.py` routes checked jobs and
+  reads local status. `cc_state.py` keeps one private atomic record per
+  stage, `cc_drawing.py` checks drawing evidence, and `cc_runtime.py`
+  handles embedded operations and the native picker. `queue_guard.py`
+  coordinates same-home jobs and Apple Events on macOS. The write path
+  checks for macOS Vectorworks 2026 Update 7 (build 879357), a saved drawing
+  at the top level and an unused Generic or VideoDA OUT-to-IN pair on the
+  active design layer. Both sockets must match the requested `???` (default),
+  `HDMI` or `LINE`. The rebuilt workflow awaits native qualification.
 - `src/vwmcp/library.py`: finds library `.vwx` files on disk (app + user folders).
 - `src/vwmcp/mvr.py` (+ `vwlib.mvr_data`): `vw_mvr_check`, MVR export pre-flight;
   pure checks over device rows (2026-11-20, offline). `hookup.py`: `vw_import_hookup`,
@@ -115,7 +114,8 @@ before changing anything that touches Vectorworks.
   a Script Errors alert in `in_front` carries the tail of Vectorworks'
   "Error Output" file (`error_output`), so the error can be read without
   clicking.
-- `scripts/install-macos.sh`: one-line installer (uv, bridge, Claude Desktop + Code config).
+- `scripts/install-macos.sh`: verifies the qualified wheel digest, registers the exact
+  wheel in Claude Desktop and Code, and points the installed bridge at the same home.
   `scripts/install-windows.ps1` parses under PowerShell 5.1 but has not been run
   live; the Windows tester installed from a checkout with `uv run vwmcp install-plugin`.
 
@@ -182,43 +182,25 @@ before changing anything that touches Vectorworks.
   model; reverted). ConnectCAD staging uses the canonical `document_path`,
   and later actions use the pinned stage. Start a live session with
   `vw_list_documents`.
-- Before opening the ConnectCAD picker, get the expected launch ID and
-  authorized revision from the exact launcher's final literal
-  `_run_native_picker(...)` call or by reading the `authorized` stage row in
-  read-only mode, matching the stage ID and retained attempt ID. Check the
-  launcher filename against the expected launch ID. Use the invoking receipt
-  only for comparison. Confirm no bridge jobs are queued or running. Open
-  the exact authorized `picker_script` through **Tools > Plug-ins > Run Script**.
-  Keep exclusive control of Vectorworks until dismissal. Make no bridge
-  calls or job claims while the picker is open. Before **OK**, confirm the
-  exact worksheet selection. Require version `1` and state `invoking` in
-  the private receipt at `picker_receipt`. Match its launch ID and revision
-  to the pre-launch values and its stage ID, saved document name and path, layer
-  name and UUID, and worksheet name and UUID to the authorization. Require
-  the same explicit `signal` as the authorization, or require that both
-  omit it for a legacy `???` stage. Cancel if any check fails or cannot be
-  completed. After dismissal, verify the observed result with the original
-  attempt ID. Only enable writes on a home used exclusively by marker-aware
-  servers and Doctor. [ConnectCAD workflow](README.md#create-one-connectcad-circuit)
-- Recover issued ConnectCAD jobs and picker attempts with the build that
-  generated them, the same bridge home, and the original drawing and layer.
-  Stop competing producers and keep older Doctor processes off the home.
-  Confirm picker dismissal, reconcile the observed outcome, and settle all
-  issued jobs. Before switching builds, finish every active stage as
-  `cleaned` or `not_staged`, stop the generating build's producers, and
-  recheck that jobs, stages, and pickers are idle. Reserve the home for that
-  build on unresolved recovery. Recovery never resubmits a picker
-  automatically. The HDMI baseline rejects explicit `LINE` stage records,
-  including terminal history. It can stage new work after the active LINE
-  stages are drained because active lookup skips `cleaned` and `not_staged`.
-  Preserve terminal LINE evidence and use a LINE-aware build for later
-  status or history lookup. Keep pre-HDMI builds out of active LINE recovery.
+- A ready ConnectCAD stage supplies the exact `picker_script` and
+  `worksheet_name`. Open the script with **Tools > Plug-ins > Run Script**
+  once the queue is idle. Confirm the exact worksheet selection or Cancel,
+  with no bridge calls, claims or Apple Events through dismissal. Then
+  verify by ID, including after Cancel. If a Circuit verifies after a
+  reported Cancel, tell the user and preserve it. Status shows historical
+  Circuit UUIDs. Use cleanup by ID only with sufficient worksheet ownership
+  evidence. [Workflow, verdicts and recovery](README.md#create-one-connectcad-circuit)
+- Take a verified offline snapshot before using the generating build to
+  settle legacy work. Preserve its separately settled evidence. Use the same
+  canonical home for clients, installer, menu and launcher. The MCPB uses
+  `${HOME}/.vwmcp`. Restart after switching matched versions or homes.
+  [Upgrade and rollback](docs/claude-config.md#connectcad-bridge-home)
 
 ## Development
 
 ```bash
 uv sync
-uv run pytest -q          # ~330 tests; fake executor runs the real bridge code
+uv run pytest -q          # fake executor runs the real bridge code
 uv run vwmcp              # stdio server
 uv build                  # wheel must contain vwmcp/_plugin/vwmcp_bridge.py
 ```
@@ -376,7 +358,7 @@ Distribution:
 - [~] ConnectCAD: schematic inventory, bounded recorded-signal tracing through
       the exact same IO socket, socket-bearing library Device placement, and
       one-circuit worksheet creation with `???`, explicit `HDMI`, or explicit
-      `LINE` are implemented. On 2026-12-10 the public LINE workflow passed
+      `LINE` are implemented. On 2026-12-10 the earlier public LINE workflow passed
       native verification and save/reopen on a disposable drawing.
       [Public LINE results](docs/vs-notes.md#public-line-workflow-2026-12-10)
       Broader circuit creation scope and device-internal routing remain future work.

@@ -24,7 +24,8 @@ from vwmcp.journal import Journal
 # the next tool call.
 DOCUMENT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("vwmcp_document", default=None)
 
-EXPECTED_BRIDGE_VERSION = "0.2.1"  # bridge 0.2: checked vs, document guard, libs by sha; 0.2.1: redraw after writes
+EXPECTED_BRIDGE_VERSION = "0.3.0"
+EXPECTED_RUNTIME_ID = "05c1c3bc137135d99a0939e036d5765beb88319ee5412d518f22fbd7a060c7cc"
 # Vectorworks major versions this release was tested against (31 = 2026).
 TESTED_VW_MAJORS = {31: "2026", 32: "2027"}  # 2027: 32.1.1, live 2026-11-19 (vs-notes)
 
@@ -43,15 +44,15 @@ via the "MCP Run Job" menu command.
 - Vectorworks merges back-to-back MCP edits into one Cmd-Z step, so to undo
   one journaled edit use vw_revert_last. For a ConnectCAD worksheet use
   vw_connectcad_circuit_stage with action="cleanup". Cleanup removes the
-  owned worksheet and leaves the circuit in the drawing.
-- For authorized ConnectCAD stages, open picker_script in Tools > Plug-ins >
-  Run Script. Keep exclusive control of Vectorworks and keep bridge jobs
-  idle until the picker closes. Follow the complete pre-OK checklist in
-  vw_connectcad_circuit_stage, including obtaining the expected launch ID
-  and authorized revision before opening the picker. Cancel if the complete
-  comparison cannot be performed or if any check fails. After the picker
-  closes, report the observed outcome with the retained attempt ID to
-  action="verify".
+  owned worksheet by stage ID. Use Vectorworks to edit a verified Circuit.
+- Check a ConnectCAD result's status before proceeding. When ready, open
+  the exact returned picker_script through Tools > Plug-ins > Run Script.
+  Confirm the exact worksheet name and cancel on mismatch. Keep control
+  of Vectorworks and leave bridge jobs idle through picker dismissal. Then
+  verify the drawing by stage_id, even after a reported Cancel. Preserve any
+  verified Circuit and tell the user if it was found after they reported Cancel.
+  A status UUID is historical. Wait for a busy stage, and inspect drift or uncertain
+  results before any new write. Cleanup preserves all Circuits.
 - Objects are identified by UUID (stable across calls); never cache handles.
 - Vectorworks embeds Python 3.9: code sent to vw_exec_python must be 3.9-
   compatible. Use vw_vs_lookup to find vs.* functions and signatures.
@@ -63,7 +64,20 @@ via the "MCP Run Job" menu command.
 
 log = logging.getLogger(__name__)
 
-mcp = MCPServer("vectorworks", instructions=INSTRUCTIONS)
+class VectorworksServer(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        if (name in ("vw_stage_connectcad_circuit", "vw_connectcad_circuit_stage")
+                and self._tool_manager.get_tool(name) is not None):
+            obsolete = sorted({"attempt_id", "picker_outcome"} & arguments.keys())
+            if arguments.get("action") == "authorize":
+                obsolete.append("action=authorize")
+            if obsolete:
+                raise ToolError("Obsolete ConnectCAD arguments: " + ", ".join(obsolete)
+                                + ". Use status, verify or cleanup with stage_id.")
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = VectorworksServer("vectorworks", instructions=INSTRUCTIONS)
 
 
 @functools.cache
@@ -91,21 +105,29 @@ def vw(fn: str, **kwargs):
         raise ToolError(str(e)) from e
 
 
-def bundled_bridge_source() -> str:
+def bundled_bridge_bytes() -> bytes:
     """The in-app bridge shipped with this server (wheel or source checkout)."""
     packaged = resources.files("vwmcp").joinpath("_plugin", "vwmcp_bridge.py")
     if packaged.is_file():
-        return packaged.read_text(encoding="utf-8")
+        return packaged.read_bytes()
     repo = Path(__file__).resolve().parents[2] / "vw-plugin" / "vwmcp" / "vwmcp_bridge.py"
-    return repo.read_text(encoding="utf-8")
+    return repo.read_bytes()
+
+
+def bundled_bridge_source() -> str:
+    return bundled_bridge_bytes().decode("utf-8")
 
 
 BRIDGE_TABLES = ("vs_types.json", "vs_safety.json")  # installed beside the bridge
 
 
+def bundled_data_bytes(name: str) -> bytes:
+    return resources.files("vwmcp").joinpath("data", name).read_bytes()
+
+
 def bundled_data(name: str) -> str:
     """A data file shipped in the package (src/vwmcp/data/<name>)."""
-    return resources.files("vwmcp").joinpath("data", name).read_text(encoding="utf-8")
+    return bundled_data_bytes(name).decode("utf-8")
 
 
 DOCUMENT_HINT = ("document: name of the document this call is meant for (as vw_document_info / "

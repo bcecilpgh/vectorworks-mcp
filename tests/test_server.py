@@ -1,12 +1,15 @@
+from types import SimpleNamespace
 import threading
 from pathlib import Path
 
 import pytest
 import vwmcp_bridge
 
-from vwmcp import app
+from vwmcp import app, documents
 from vwmcp.tools import generic as server
 from vwmcp.client import Bridge
+
+_REAL_LIST_DOCUMENTS = documents.list_documents
 
 
 class Runner:
@@ -57,7 +60,7 @@ def no_applescript(monkeypatch):
     from vwmcp import documents
 
     monkeypatch.setattr(documents, "list_documents",
-                        lambda: {"documents": ["Plot.vwx", "Other.vwx"], "active": "Plot.vwx", "paths": {}})
+                        lambda *, root: {"documents": ["Plot.vwx", "Other.vwx"], "active": "Plot.vwx", "paths": {}})
 
 
 @pytest.fixture(autouse=True)
@@ -135,7 +138,7 @@ def test_ping_reports_versions_and_document():
 def test_ping_warns_on_bridge_version_mismatch(monkeypatch):
     monkeypatch.setattr(app, "EXPECTED_BRIDGE_VERSION", "9.9.9")
     out = server.vw_ping()
-    assert "9.9.9" in out["warning"] and "install" in out["warning"]
+    assert "9.9.9" in out["warning"] and "vw_doctor(fix=True)" in out["warning"]
 
 
 def test_vs_lookup_searches_names_and_docs():
@@ -195,7 +198,7 @@ def test_ping_lists_open_documents():
 def test_ping_document_listing_failure_is_soft(monkeypatch):
     from vwmcp import documents
 
-    def boom():
+    def boom(*, root):
         raise documents.DocumentsError("osascript failed")
 
     monkeypatch.setattr(documents, "list_documents", boom)
@@ -217,7 +220,7 @@ def _checks(bridge_ok=True):
 
     return [Check("version", True, "Vectorworks 2026"),
             Check("bridge", bridge_ok, "0.1.0 at /x" if bridge_ok else "not installed at /x",
-                  "" if bridge_ok else "Run the installer again, or: vwmcp install-plugin"),
+                  "" if bridge_ok else "Use the matching Doctor after draining jobs."),
             Check("vectorworks", None, "not running")]
 
 
@@ -232,36 +235,55 @@ def test_doctor_reports_checks_without_fixing(monkeypatch):
 
     monkeypatch.setattr(doctor, "run_checks", fake_run)
     out = server.vw_doctor()
-    assert seen["fix"] is False
+    assert seen == {"root": app.get_bridge().root}
     assert out["ok"] is False
     assert out["checks"][1] == {"name": "bridge", "ok": False, "detail": "not installed at /x",
-                                "fix": "Run the installer again, or: vwmcp install-plugin"}
+                                "fix": "Use the matching Doctor after draining jobs."}
     assert out["checks"][2]["ok"] is None
     assert "installed" not in out
-    assert "fix=True" in out["next_step"]
+    assert out["next_step"] == out["checks"][1]["fix"]
+
+
+@pytest.mark.parametrize("case", ["setting", "home", "unreadable", "late_failure"])
+def test_doctor_uses_recovery_guidance(monkeypatch, case):
+    from vwmcp import doctor
+
+    check = {
+        "setting": doctor.Check("bridge", False, "Damaged home setting", "Correct the setting manually."),
+        "home": doctor.Check("runtime", False, "Noncanonical home", "Set VWMCP_HOME to the canonical path."),
+        "unreadable": doctor.Check("runtime", False, "Runtime is unreadable."),
+        "late_failure": doctor.Check("runtime", False, "Ambiguous stage storage."),
+    }[case]
+    checks = [c for c in _checks() if c.name != check.name] + [check]
+    installed = "Installed" if case == "late_failure" else None
+    monkeypatch.setattr(doctor, "run_checks", lambda **kwargs: checks)
+    monkeypatch.setattr(doctor, "fix_and_check", lambda root: (checks, installed))
+    out = server.vw_doctor(fix=installed is not None)
+    assert out["ok"] is False
+    assert (check.fix or check.detail) in out["next_step"]
+    assert "fix=True" not in out["next_step"] and "vw_ping" not in out["next_step"]
+    if installed:
+        assert "Quit and reopen Vectorworks" in out["next_step"]
 
 
 def test_doctor_fix_installs_missing_bridge(monkeypatch, tmp_path):
     from vwmcp import doctor, install
 
+    root = tmp_path / "bridge"
     calls = []
-    monkeypatch.setattr(doctor, "run_checks", lambda **kw: (calls.append(("run", kw["fix"])) or _checks(bridge_ok=False)) if not calls else _checks(True))
-    monkeypatch.setattr(install, "plugin_dir", lambda version: tmp_path / "Plug-ins" / "vwmcp")
-    monkeypatch.setattr(install, "install_plugin", lambda target, home=None: calls.append(("install", target, home)) or "Installed")
+    monkeypatch.setattr(app, "get_bridge", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(doctor, "fix_and_check", lambda selected: (calls.append(selected) or _checks(True), "Installed"))
     out = server.vw_doctor(fix=True)
-    assert calls[0] == ("run", True)
-    assert calls[1][0] == "install" and calls[1][1] == tmp_path / "Plug-ins" / "vwmcp"
-    assert calls[1][2] == app.get_bridge().root
+    assert calls == [root]
     assert out["installed"] == "Installed"
-    assert out["ok"] is True  # re-checked after the install
+    assert out["ok"] is True
     assert install.MENU_STEP in out["next_step"]
 
 
 def test_doctor_fix_does_not_install_when_bridge_is_fine(monkeypatch):
     from vwmcp import doctor, install
 
-    monkeypatch.setattr(doctor, "run_checks", lambda **kw: _checks(True))
-    monkeypatch.setattr(install, "install_plugin", lambda *a, **k: pytest.fail("must not install"))
+    monkeypatch.setattr(doctor, "fix_and_check", lambda root: (_checks(True), None))
     out = server.vw_doctor(fix=True)
     assert out["ok"] is True and "installed" not in out
 
@@ -374,3 +396,54 @@ def test_exec_python_can_allow_dialogs(bridge_with_fake, monkeypatch):
     seen.clear()
     server.vw_exec_python("1", modifies_document=False, allow_dialogs=True)  # raw path (_run_raw)
     assert seen["allow_dialogs"] is True
+
+
+@pytest.mark.parametrize("operation", ["ping", "list", "open", "switch"])
+def test_document_tools_use_configured_bridge_home(operation, root, tmp_path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from vwmcp import queue_guard
+
+    default = tmp_path / "different-home"
+    (default / "jobs").mkdir(parents=True)
+    (root / "jobs").mkdir(parents=True)
+    drawing = tmp_path / "Plot.vwx"
+    drawing.touch()
+    monkeypatch.setattr(queue_guard, "on_mac", lambda: True)
+    monkeypatch.setattr(documents, "DEFAULT_ROOT", default)
+    monkeypatch.setattr(documents, "list_documents", _REAL_LIST_DOCUMENTS)
+    requests, remembered = [], []
+    real_remember = documents.remember
+
+    def forbidden(*args, **kwargs):
+        requests.append(args)
+        pytest.fail("sent a document event while the actual bridge home was locked")
+
+    def remember(name, path, *, root):
+        remembered.append(root)
+        return real_remember(name, path, root=root)
+
+    monkeypatch.setattr(documents, "remember", remember)
+    monkeypatch.setattr(documents.subprocess, "run", forbidden)
+    monkeypatch.setattr(server, "vw", lambda *a: {"name": "Plot.vwx", "path": str(drawing)})
+    monkeypatch.setattr(server, "_run_raw", lambda code: {
+        "ok": True, "value": {"version": "31.7.0", "build": 879357, "document": "Plot.vwx"},
+        "bridge_version": app.EXPECTED_BRIDGE_VERSION,
+    })
+
+    with queue_guard.jobs(root, exclusive=True):
+        if operation == "ping":
+            assert "busy" in server.vw_ping()["documents_error"]
+            assert remembered == []
+        else:
+            call = {
+                "list": server.vw_list_documents,
+                "open": lambda: server.vw_open_document(str(drawing)),
+                "switch": lambda: server.vw_switch_document(str(drawing)),
+            }[operation]
+            with pytest.raises(ToolError, match="busy"):
+                call()
+            assert remembered == [root]
+    assert requests == []
+    assert not (default / "document_paths.json").exists()
+    assert not (root / "document_paths.json").exists()
