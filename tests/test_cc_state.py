@@ -712,7 +712,55 @@ def test_ready_projection_detects_completed_retirement(sample):
         state.view(home, ready)
 
 
-@pytest.mark.parametrize("replacement", ["transition", "retired", "malformed"])
+@pytest.mark.parametrize("resolves_as", ["alias", "replacement", "symlink", "unreadable"])
+def test_directory_entry_rejects_negative_listing_when_lookup_cannot_confirm_absence(
+        sample, monkeypatch, resolves_as):
+    home, record = sample
+    with state.locked(home) as root:
+        state.save(root, record)
+    stage = root / SID
+    alias = root / (SID + "-alias")
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+    lookup = os.stat
+    lookups = []
+
+    def lookup_during_rename(name, *, dir_fd=None, follow_symlinks=True):
+        if name != SID or dir_fd != root_fd:
+            return lookup(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        assert follow_symlinks is False
+        lookups.append(name)
+        if len(lookups) == 1:
+            entry = lookup(name, dir_fd=dir_fd, follow_symlinks=False)
+            stage.rename(alias)
+            return entry
+        if resolves_as == "alias":
+            return lookup(alias.name, dir_fd=dir_fd, follow_symlinks=False)
+        if resolves_as == "replacement":
+            stage.mkdir(mode=0o700)
+        elif resolves_as == "symlink":
+            stage.symlink_to(alias)
+        else:
+            raise PermissionError("fixture lookup denied")
+        return lookup(name, dir_fd=dir_fd, follow_symlinks=False)
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "stat", lookup_during_rename)
+            if resolves_as == "unreadable":
+                with pytest.raises(PermissionError, match="fixture lookup denied"):
+                    state._directory_entry(root_fd, SID, stage_fd, 0o700)
+            else:
+                with pytest.raises(state.StateError, match="Noncanonical ConnectCAD directory name"):
+                    state._directory_entry(root_fd, SID, stage_fd, 0o700)
+    finally:
+        os.close(stage_fd)
+        os.close(root_fd)
+    assert lookups == [SID, SID]
+    assert (alias / "stage.json").is_file()
+
+
+@pytest.mark.parametrize("replacement", ["transition", "retired", "empty", "malformed"])
 def test_snapshot_conflict_after_writer_releases(sample, monkeypatch, replacement):
     home, record = sample
     with state.locked(home) as root:
@@ -725,9 +773,20 @@ def test_snapshot_conflict_after_writer_releases(sample, monkeypatch, replacemen
         if name == "stage.json" and not changed:
             changed.append(name)
             with state.locked(home) as root:
-                if replacement == "retired":
+                if replacement in ("retired", "empty"):
                     state.save(root, dict(ready, phase="cleaning"))
-                    state.retire(root, SID)
+                    with monkeypatch.context() as fault:
+                        if replacement == "empty":
+                            def fail_rmdir(name, *, dir_fd):
+                                assert name == SID and dir_fd == state._locked(root)
+                                assert list((root / SID).iterdir()) == []
+                                raise OSError("fixture stopped at rmdir")
+
+                            fault.setattr(os, "rmdir", fail_rmdir)
+                            with pytest.raises(OSError, match="fixture stopped at rmdir"):
+                                state.retire(root, SID)
+                        else:
+                            state.retire(root, SID)
                 else:
                     state.save(root, dict(ready, phase="invoking"))
                     if replacement == "malformed":
@@ -738,8 +797,14 @@ def test_snapshot_conflict_after_writer_releases(sample, monkeypatch, replacemen
     if replacement == "transition":
         with pytest.raises(state.StateBusy, match="changed"):
             state.snapshot(home, SID)
-    elif replacement == "retired":
+    elif replacement in ("retired", "empty"):
         assert state.snapshot(home, SID) is None
+        stage = home / "connectcad-live" / SID
+        if replacement == "empty":
+            assert list(stage.iterdir()) == []
+            assert state.snapshot(home, SID) is None
+        else:
+            assert not stage.exists()
     else:
         with pytest.raises(state.StateError, match="Unreadable stage JSON") as failure:
             state.snapshot(home, SID)

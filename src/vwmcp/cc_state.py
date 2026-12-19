@@ -12,7 +12,7 @@ from uuid import RFC_4122, UUID, uuid4
 
 BRIDGE_VERSION = "0.3.0"
 CIRCUIT_API = 1
-RUNTIME_ID = "26363df8c71dd101bc23f944683040400befe8d574a9227506ebba8ba21e863b"
+RUNTIME_ID = "5ee9c7ac2ffd86f4306b1d24338ba45eda05b9fb2372c34e8d9ebdf53f11a318"
 
 _ROOT = "connectcad-live"
 _RECORD = "stage.json"
@@ -219,7 +219,10 @@ def _directory_entry(parent, name, fd, mode=0):
     _require(stat.S_ISDIR(entry.st_mode) and _identity(entry) == _identity(opened),
              "ConnectCAD directory identity changed")
     _private(entry, mode)
-    _require(parent is None or name in os.listdir(parent), "Noncanonical ConnectCAD directory name")
+    if parent is not None and name not in os.listdir(parent):
+        # A missing spelling can also mean the directory disappeared.
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        raise StateError("Noncanonical ConnectCAD directory name")
 
 
 @contextmanager
@@ -426,7 +429,8 @@ def snapshot(home: Path, sid: str) -> Optional[dict]:
             except FileNotFoundError:
                 _root_entry(root, parent, fd)
                 return None
-            _read_stage(root, stage, sid)
+            if _read_stage(root, stage, sid, allow_empty=True) is None:
+                return None
             raise StateBusy("ConnectCAD stage changed during observation") from exc
         return None if observed is None else observed.record
 

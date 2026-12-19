@@ -1086,6 +1086,65 @@ def test_initial_stage_observation_busy_is_local(menu, monkeypatch, action, sour
     assert result.keys() == {"status", "stage_id", "error", "next_step"}
 
 
+@pytest.mark.parametrize(("cut", "action"), [
+    ("before_lookup", "status"),
+    ("after_lookup", "status"),
+    ("after_lookup", "verify"),
+    ("after_lookup", "cleanup"),
+    ("before_display", "status"),
+])
+def test_completed_retirement_during_local_action(menu, monkeypatch, cut, action):
+    from vwmcp import connectcad_workflow as workflow
+
+    sid = menu.stage()
+    root = menu.home / "connectcad-live"
+    root_info = root.stat()
+    root_identity = (root_info.st_dev, root_info.st_ino)
+    lookup = os.stat
+    observations = []
+    retired = []
+
+    def retire():
+        retired.append(sid)
+        with menu.state.locked(menu.home) as locked:
+            if cut == "before_display":
+                menu.state.save(locked, dict(ready, phase="cleaning"))
+            menu.state.retire(locked, sid)
+
+    ready = menu.record(sid)
+    if cut != "before_display":
+        menu.save(dict(ready, phase="cleaning"))
+
+    def lookup_during_retirement(name, *, dir_fd=None, follow_symlinks=True):
+        if not retired and name == sid and dir_fd is not None:
+            parent = os.fstat(dir_fd)
+            if (parent.st_dev, parent.st_ino) == root_identity:
+                assert follow_symlinks is False
+                observations.append(cut)
+                if cut == "before_lookup":
+                    retire()
+                elif cut == "after_lookup" or len(observations) == 2:
+                    entry = lookup(name, dir_fd=dir_fd, follow_symlinks=False)
+                    retire()
+                    return entry
+        return lookup(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def unexpected_job(*args, **kwargs):
+        pytest.fail("local retirement observation submitted a job")
+
+    bridge = SimpleNamespace(root=menu.home, run=unexpected_job)
+    monkeypatch.setattr(os, "stat", lookup_during_retirement)
+    first = workflow.circuit_stage_action(bridge, sid, action)
+    assert retired == [sid] and observations == [cut] * (2 if cut == "before_display" else 1)
+    assert root.is_dir() and not (root / sid).exists()
+    subsequent = workflow.circuit_stage_action(bridge, sid, action)
+    assert first["status"] == ("stage_busy" if cut == "before_display" else "unknown_stage")
+    assert subsequent["status"] == "unknown_stage"
+    for result in (first, subsequent):
+        assert result["stage_id"] == sid and result.keys() == {"status", "stage_id", "error", "next_step"}
+    assert menu.payloads == [] and not (menu.home / "jobs").exists()
+
+
 @pytest.mark.parametrize("phase", ["invoking", "checking", "drift", "unresolved", "cleaning",
                                    "cleaning_with_history"])
 def test_verify_reply_respects_observed_terminal_facts(isolated_python, menu, monkeypatch, phase):
